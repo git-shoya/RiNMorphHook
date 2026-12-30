@@ -14,7 +14,6 @@ class MorphIconHook : IXposedHookLoadPackage {
 
         private const val REGION_CLASS = "gm.gda"
         private const val OVERSEAS_METHOD = "x"
-        private const val PRESENTER_GATE_METHOD = "r"
 
         private const val PRESENTER_CLASS = "r7.gdk"
         private const val IS_SUPPORT_MORPH_METHOD = "K5"
@@ -23,7 +22,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         private const val MORPH_ICON_CLASS = "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon"
         private const val SHOW_MORPH_BTN_METHOD = "W8"
 
-        private const val STATE_SINGLETON_CLASS = "t5.gdd"
+        private val inW8 = ThreadLocal.withInitial { false }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -31,114 +30,70 @@ class MorphIconHook : IXposedHookLoadPackage {
         val cl = lpparam.classLoader
 
         XposedBridge.log("$TAG Loaded into ${lpparam.packageName}")
-        hookRegionChecks(cl)
-        hookShowMorphBtnLogger(cl)
-        hookPresenterDiagnostics(cl)
+        hookShowMorphBtnAndOverseas(cl)
+        hookIsSupportMorphZeroLag(cl)
     }
 
-    private fun hookRegionChecks(cl: ClassLoader) {
-        val regionClass = XposedHelpers.findClassIfExists(REGION_CLASS, cl) ?: run {
-            XposedBridge.log("$TAG Class not found: $REGION_CLASS")
-            return
+    private fun hookShowMorphBtnAndOverseas(cl: ClassLoader) {
+        val regionClass = XposedHelpers.findClassIfExists(REGION_CLASS, cl)
+        val morphClass = XposedHelpers.findClassIfExists(MORPH_ICON_CLASS, cl)
+
+        if (regionClass != null) {
+            runCatching {
+                XposedHelpers.findAndHookMethod(
+                    regionClass,
+                    OVERSEAS_METHOD,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (inW8.get() == true) {
+                                param.result = false
+                            }
+                        }
+                    }
+                )
+            }.onFailure { XposedBridge.log("$TAG Failed to hook gm.gda.x(): $it") }
         }
 
-        // Only spoof gm.gda.x() inside MorphItemIcon.W8() — never during launcher startup
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                regionClass,
-                OVERSEAS_METHOD,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val fromW8 = Thread.currentThread().stackTrace.any { frame ->
-                            frame.className == MORPH_ICON_CLASS &&
-                                frame.methodName == SHOW_MORPH_BTN_METHOD
+        if (morphClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(
+                    morphClass,
+                    SHOW_MORPH_BTN_METHOD,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            inW8.set(true)
+                            XposedBridge.log("$TAG MorphItemIcon.W8() entered")
                         }
-                        if (fromW8) {
-                            param.result = false
-                            XposedBridge.log("$TAG gm.gda.x() -> false (inside MorphItemIcon.W8)")
-                        }
-                    }
-                }
-            )
-        }.onFailure { XposedBridge.log("$TAG Failed to hook gm.gda.x(): $it") }
 
-        // Only spoof gm.gda.r() inside r7.gdk.K5()
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                regionClass,
-                PRESENTER_GATE_METHOD,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val fromK5 = Thread.currentThread().stackTrace.any { frame ->
-                            frame.className == PRESENTER_CLASS &&
-                                frame.methodName == IS_SUPPORT_MORPH_METHOD
-                        }
-                        if (fromK5) {
-                            param.result = false
-                            XposedBridge.log("$TAG gm.gda.r() -> false (inside r7.gdk.K5)")
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            inW8.set(false)
                         }
                     }
-                }
-            )
-        }.onFailure { XposedBridge.log("$TAG Failed to hook gm.gda.r(): $it") }
+                )
+            }.onFailure { XposedBridge.log("$TAG Failed to hook W8(): $it") }
+        }
     }
 
-    private fun hookShowMorphBtnLogger(cl: ClassLoader) {
-        val morphClass = XposedHelpers.findClassIfExists(MORPH_ICON_CLASS, cl) ?: run {
-            XposedBridge.log("$TAG Class not found: $MORPH_ICON_CLASS")
-            return
-        }
-
-        runCatching {
-            XposedBridge.hookAllMethods(
-                morphClass,
-                SHOW_MORPH_BTN_METHOD,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        XposedBridge.log("$TAG MorphItemIcon.W8() called")
-                    }
-                }
-            )
-        }.onFailure { XposedBridge.log("$TAG Failed to hook W8(): $it") }
-    }
-
-    private fun hookPresenterDiagnostics(cl: ClassLoader) {
-        val presenterClass = XposedHelpers.findClassIfExists(PRESENTER_CLASS, cl) ?: run {
-            XposedBridge.log("$TAG Class not found: $PRESENTER_CLASS")
-            return
-        }
+    private fun hookIsSupportMorphZeroLag(cl: ClassLoader) {
+        val presenterClass = XposedHelpers.findClassIfExists(PRESENTER_CLASS, cl) ?: return
 
         runCatching {
             XposedHelpers.findAndHookMethod(
                 presenterClass,
                 IS_SUPPORT_MORPH_METHOD,
                 object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val supported = param.result as? Boolean ?: false
-                        val presenterName = param.thisObject?.javaClass?.name ?: "unknown"
-
-                        if (supported) {
-                            XposedBridge.log("$TAG K5()=true on $presenterName")
-                            return
-                        }
-
-                        val morphInfo = runCatching {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val info = runCatching {
                             XposedHelpers.callMethod(param.thisObject, GET_MORPH_INFO_METHOD)
-                        }.getOrNull()
+                        }.getOrNull() ?: return
 
                         val container = runCatching {
-                            morphInfo?.let { XposedHelpers.callMethod(it, "getContainer") }
-                        }.getOrNull()
+                            XposedHelpers.callMethod(info, "getContainer") as? Long
+                        }.getOrNull() ?: return
 
-                        val blockedByT5 = runCatching {
-                            val singletonClass = XposedHelpers.findClass(STATE_SINGLETON_CLASS, cl)
-                            val instance = XposedHelpers.callStaticMethod(singletonClass, "gdh")
-                            XposedHelpers.callMethod(instance, "gdj")
-                        }.getOrNull()
-
-                        XposedBridge.log(
-                            "$TAG K5()=false on $presenterName | D5=${morphInfo != null} | t5.gdj=$blockedByT5 | container=$container"
-                        )
+                        if (container != -101L) {
+                            param.result = true
+                        }
                     }
                 }
             )
