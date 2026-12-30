@@ -184,7 +184,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }.onFailure { XposedBridge.log("$TAG Failed to hook LauncherEnvironmentManagerMain.h0(): $it") }
 
             runCatching {
-                XposedHelpers.hookAllMethods(
+                XposedBridge.hookAllMethods(
                     envClass,
                     ENV_ITEM_BLOCK_METHOD,
                     object : XC_MethodHook() {
