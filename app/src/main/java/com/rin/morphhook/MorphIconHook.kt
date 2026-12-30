@@ -15,6 +15,11 @@ class MorphIconHook : IXposedHookLoadPackage {
         private const val REGION_CLASS = "gm.gda"
         private const val OVERSEAS_METHOD = "x"
 
+        private const val ENV_MANAGER_CLASS = "com.bbk.launcher2.environment.LauncherEnvironmentManagerMain"
+        private const val ENV_GATE_METHOD = "h0"
+
+        private const val DRAG_CONTROLLER_CLASS = "com.bbk.launcher2.ui.dragndrop.gdj"
+
         private const val PRESENTER_CLASS = "r7.gdk"
         private const val IS_SUPPORT_MORPH_METHOD = "K5"
         private const val GET_MORPH_INFO_METHOD = "D5"
@@ -22,7 +27,11 @@ class MorphIconHook : IXposedHookLoadPackage {
         private const val MORPH_ICON_CLASS = "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon"
         private const val SHOW_MORPH_BTN_METHOD = "W8"
 
+        private const val ORIGIN_FOLDER_CLASS = "com.bbk.launcher2.ui.originfolder.OriginFolderIcon"
+        private const val FOLDER_MORPH_METHOD = "r6"
+
         private val inW8 = ThreadLocal.withInitial { false }
+        private val inDragController = ThreadLocal.withInitial { false }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -31,13 +40,12 @@ class MorphIconHook : IXposedHookLoadPackage {
 
         XposedBridge.log("$TAG Loaded into ${lpparam.packageName}")
         hookShowMorphBtnAndOverseas(cl)
+        hookDragControllerAndEnvGate(cl)
         hookIsSupportMorphZeroLag(cl)
     }
 
     private fun hookShowMorphBtnAndOverseas(cl: ClassLoader) {
         val regionClass = XposedHelpers.findClassIfExists(REGION_CLASS, cl)
-        val morphClass = XposedHelpers.findClassIfExists(MORPH_ICON_CLASS, cl)
-
         if (regionClass != null) {
             runCatching {
                 XposedHelpers.findAndHookMethod(
@@ -54,6 +62,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }.onFailure { XposedBridge.log("$TAG Failed to hook gm.gda.x(): $it") }
         }
 
+        val morphClass = XposedHelpers.findClassIfExists(MORPH_ICON_CLASS, cl)
         if (morphClass != null) {
             runCatching {
                 XposedBridge.hookAllMethods(
@@ -71,6 +80,63 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 )
             }.onFailure { XposedBridge.log("$TAG Failed to hook W8(): $it") }
+        }
+
+        val folderClass = XposedHelpers.findClassIfExists(ORIGIN_FOLDER_CLASS, cl)
+        if (folderClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(
+                    folderClass,
+                    FOLDER_MORPH_METHOD,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            inW8.set(true)
+                        }
+
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            inW8.set(false)
+                        }
+                    }
+                )
+            }.onFailure { XposedBridge.log("$TAG Failed to hook OriginFolderIcon.r6(): $it") }
+        }
+    }
+
+    private fun hookDragControllerAndEnvGate(cl: ClassLoader) {
+        val dragClass = XposedHelpers.findClassIfExists(DRAG_CONTROLLER_CLASS, cl)
+        val envClass = XposedHelpers.findClassIfExists(ENV_MANAGER_CLASS, cl)
+
+        if (dragClass != null) {
+            val dragScopeHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    inDragController.set(true)
+                }
+
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    inDragController.set(false)
+                }
+            }
+
+            dragClass.declaredMethods.forEach { method ->
+                runCatching { XposedBridge.hookMethod(method, dragScopeHook) }
+            }
+        }
+
+        if (envClass != null) {
+            runCatching {
+                XposedHelpers.findAndHookMethod(
+                    envClass,
+                    ENV_GATE_METHOD,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (inDragController.get() == true) {
+                                param.result = false
+                                XposedBridge.log("$TAG LauncherEnvironmentManagerMain.h0() -> false (dragndrop)")
+                            }
+                        }
+                    }
+                )
+            }.onFailure { XposedBridge.log("$TAG Failed to hook LauncherEnvironmentManagerMain.h0(): $it") }
         }
     }
 
