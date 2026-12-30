@@ -42,26 +42,27 @@ class MorphIconHook : IXposedHookLoadPackage {
             return
         }
 
+        // Only spoof gm.gda.x() inside MorphItemIcon.W8() — never during launcher startup
         runCatching {
             XposedHelpers.findAndHookMethod(
                 regionClass,
                 OVERSEAS_METHOD,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val isMorphCaller = Thread.currentThread().stackTrace.any { frame ->
-                            frame.className.startsWith("com.bbk.launcher2.exploredesktop.") ||
-                                frame.className == PRESENTER_CLASS ||
-                                frame.className.contains("Morph")
+                        val fromW8 = Thread.currentThread().stackTrace.any { frame ->
+                            frame.className == MORPH_ICON_CLASS &&
+                                frame.methodName == SHOW_MORPH_BTN_METHOD
                         }
-                        if (isMorphCaller) {
+                        if (fromW8) {
                             param.result = false
-                            XposedBridge.log("$TAG gm.gda.x() -> false (morph caller)")
+                            XposedBridge.log("$TAG gm.gda.x() -> false (inside MorphItemIcon.W8)")
                         }
                     }
                 }
             )
         }.onFailure { XposedBridge.log("$TAG Failed to hook gm.gda.x(): $it") }
 
+        // Only spoof gm.gda.r() inside r7.gdk.K5()
         runCatching {
             XposedHelpers.findAndHookMethod(
                 regionClass,
