@@ -9,7 +9,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 class MorphIconHook : IXposedHookLoadPackage {
 
     companion object {
-        private const val TARGET_PKG = "com.bbk.launcher2"
+        private val TARGET_PKGS = setOf("com.android.launcher3", "com.bbk.launcher2")
         private const val TAG = "[RiN-MorphHook]"
 
         private const val REGION_CLASS = "gm.gda"
@@ -20,15 +20,19 @@ class MorphIconHook : IXposedHookLoadPackage {
         private const val IS_SUPPORT_MORPH_METHOD = "K5"
         private const val GET_MORPH_INFO_METHOD = "D5"
 
+        private const val MORPH_ICON_CLASS = "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon"
+        private const val SHOW_MORPH_BTN_METHOD = "W8"
+
         private const val STATE_SINGLETON_CLASS = "t5.gdd"
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName != TARGET_PKG) return
+        if (lpparam.packageName !in TARGET_PKGS) return
         val cl = lpparam.classLoader
 
-        XposedBridge.log("$TAG Loaded into $TARGET_PKG")
+        XposedBridge.log("$TAG Loaded into ${lpparam.packageName}")
         hookRegionChecks(cl)
+        hookShowMorphBtnLogger(cl)
         hookPresenterDiagnostics(cl)
     }
 
@@ -38,7 +42,6 @@ class MorphIconHook : IXposedHookLoadPackage {
             return
         }
 
-        // Bypass "showMorphBtn isOversea" in MorphItemIcon.W8() without flipping the whole launcher
         runCatching {
             XposedHelpers.findAndHookMethod(
                 regionClass,
@@ -47,7 +50,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val isMorphCaller = Thread.currentThread().stackTrace.any { frame ->
                             frame.className.startsWith("com.bbk.launcher2.exploredesktop.") ||
-                                frame.className == PRESENTER_CLASS
+                                frame.className == PRESENTER_CLASS ||
+                                frame.className.contains("Morph")
                         }
                         if (isMorphCaller) {
                             param.result = false
@@ -58,7 +62,6 @@ class MorphIconHook : IXposedHookLoadPackage {
             )
         }.onFailure { XposedBridge.log("$TAG Failed to hook gm.gda.x(): $it") }
 
-        // Bypass non-pb.c0 gate inside r7.gdk.K5() so regular app icons can morph
         runCatching {
             XposedHelpers.findAndHookMethod(
                 regionClass,
@@ -77,6 +80,25 @@ class MorphIconHook : IXposedHookLoadPackage {
                 }
             )
         }.onFailure { XposedBridge.log("$TAG Failed to hook gm.gda.r(): $it") }
+    }
+
+    private fun hookShowMorphBtnLogger(cl: ClassLoader) {
+        val morphClass = XposedHelpers.findClassIfExists(MORPH_ICON_CLASS, cl) ?: run {
+            XposedBridge.log("$TAG Class not found: $MORPH_ICON_CLASS")
+            return
+        }
+
+        runCatching {
+            XposedBridge.hookAllMethods(
+                morphClass,
+                SHOW_MORPH_BTN_METHOD,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        XposedBridge.log("$TAG MorphItemIcon.W8() called")
+                    }
+                }
+            )
+        }.onFailure { XposedBridge.log("$TAG Failed to hook W8(): $it") }
     }
 
     private fun hookPresenterDiagnostics(cl: ClassLoader) {
