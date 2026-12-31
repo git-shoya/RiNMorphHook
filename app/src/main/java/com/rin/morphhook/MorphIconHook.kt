@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.17 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.18 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -402,7 +402,22 @@ class MorphIconHook : IXposedHookLoadPackage {
             runCatching {
                 XposedBridge.hookAllMethods(r7GdkP4, "P4", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject
                         val span = param.args.getOrNull(0)
+                        if (self != null && span != null) {
+                            val icon = runCatching { XposedHelpers.callMethod(self, "C5") }.getOrNull()
+                            val cur = if (icon != null) runCatching { XposedHelpers.callMethod(icon, "getCellAndSpan") }.getOrNull() else null
+                            if (cur != null) {
+                                val curX = runCatching { XposedHelpers.getIntField(cur, "gda") }.getOrNull()
+                                val curY = runCatching { XposedHelpers.getIntField(cur, "gdb") }.getOrNull()
+                                val tgtX = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrNull()
+                                val tgtY = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrNull()
+                                if (curX != null && curY != null && (tgtX != curX || tgtY != curY)) {
+                                    runCatching { XposedHelpers.setIntField(span, "gda", curX) }
+                                    runCatching { XposedHelpers.setIntField(span, "gdb", curY) }
+                                }
+                            }
+                        }
                         if (p4Logged.incrementAndGet() <= 12) {
                             XposedBridge.log("$TAG r7.gdk.P4() targetSpan=$span")
                         }
@@ -448,6 +463,32 @@ class MorphIconHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (d5Logged.incrementAndGet() <= 10) {
                             XposedBridge.log("$TAG r7.gdk.d5() span=${param.args.getOrNull(0)}")
+                        }
+                    }
+                })
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(r7GdkP4, "d5", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject ?: return
+                        val span = param.args.getOrNull(0) ?: return
+                        val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrNull() ?: return
+                        val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrNull() ?: return
+                        val info = runCatching { XposedHelpers.callMethod(self, "D5") }.getOrNull() ?: return
+                        runCatching { XposedHelpers.setIntField(info, "spanX", sx) }
+                        runCatching { XposedHelpers.setIntField(info, "spanY", sy) }
+                        runCatching { XposedHelpers.callMethod(info, "setSpanX", sx) }
+                        runCatching { XposedHelpers.callMethod(info, "setSpanY", sy) }
+                        val icon = runCatching { XposedHelpers.callMethod(self, "C5") as? View }.getOrNull()
+                        icon?.post {
+                            val lp = icon.layoutParams
+                            if (lp != null) {
+                                runCatching { XposedHelpers.setIntField(lp, "cellHSpan", sx) }
+                                runCatching { XposedHelpers.setIntField(lp, "cellVSpan", sy) }
+                                icon.layoutParams = lp
+                            }
+                            icon.requestLayout()
+                            (icon.parent as? View)?.requestLayout()
                         }
                     }
                 })
