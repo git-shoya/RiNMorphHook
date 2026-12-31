@@ -45,7 +45,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.25 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.26 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -584,22 +584,48 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        // 4c. Enable tap-to-resize shape cycling in r7.gdk.f5() and guard MorphAnimView.gdf() completion
+        // 4c. Force tap-to-resize shape cycling in r7.gdk.f5() and preserve target span across 350ms anim
+        val clonedTargetSpans = Collections.synchronizedMap(WeakHashMap<Any, IntArray>())
+
+        fun cloneU7Gdw(orig: Any, cx: Int, cy: Int, sx: Int, sy: Int): Any {
+            return runCatching {
+                XposedHelpers.newInstance(orig.javaClass, cx, cy, sx, sy)
+            }.getOrElse {
+                XposedHelpers.setIntField(orig, "gda", cx)
+                XposedHelpers.setIntField(orig, "gdb", cy)
+                XposedHelpers.setIntField(orig, "gdc", sx)
+                XposedHelpers.setIntField(orig, "gdd", sy)
+                orig
+            }
+        }
+
         if (presenterClass != null) {
             val f5Logged = AtomicInteger(0)
             runCatching {
                 XposedBridge.hookAllMethods(presenterClass, "f5", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val span = param.args.getOrNull(0) ?: return
+                        val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                        val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                        clonedTargetSpans[span] = intArrayOf(sx, sy)
+                    }
+
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val curRes = param.result as? Int ?: -1
-                        if (curRes >= 0) return
                         val self = param.thisObject ?: return
                         val span = param.args.getOrNull(0) ?: return
+                        val before = clonedTargetSpans[span] ?: return
+                        val afterSx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                        val afterSy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                        val curRes = param.result as? Int ?: -1
+                        // If f5() failed OR returned >=0 without actually changing span dimensions, cycle manually
+                        if (curRes >= 0 && (afterSx != before[0] || afterSy != before[1])) return
+
                         val cellLayout = runCatching { XposedHelpers.callMethod(self, "k5") }.getOrNull() ?: return
                         val iconView = runCatching { XposedHelpers.callMethod(self, "C5") }.getOrNull() ?: return
                         val cx = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrDefault(0)
                         val cy = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrDefault(0)
-                        val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
-                        val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                        val sx = before[0]
+                        val sy = before[1]
                         val maxX = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountX") as? Int }.getOrNull() ?: 5
                         val maxY = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountY") as? Int }.getOrNull() ?: 7
 
@@ -628,7 +654,6 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 return
                             }
                         }
-                        // Restore original span if none fit
                         runCatching {
                             XposedHelpers.setIntField(span, "gda", cx)
                             XposedHelpers.setIntField(span, "gdb", cy)
@@ -640,31 +665,8 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        val morphAnimViewClass = XposedHelpers.findClassIfExists(
-            "com.bbk.launcher2.launcherIcon.morph.MorphAnimView", cl
-        )
-        if (morphAnimViewClass != null) {
-            val gdfLogged = AtomicInteger(0)
-            runCatching {
-                XposedBridge.hookAllMethods(morphAnimViewClass, "gdf", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val view = param.thisObject as? View ?: return
-                        if (view.parent == null) {
-                            runCatching { (XposedHelpers.getObjectField(view, "gdb") as? Drawable)?.alpha = 255 }
-                            runCatching { (XposedHelpers.getObjectField(view, "gdc") as? Drawable)?.alpha = 255 }
-                            val listener = runCatching { XposedHelpers.getObjectField(view, "f") }.getOrNull()
-                            val res = if (listener != null) runCatching { XposedHelpers.callMethod(listener, "gda") } else null
-                            runCatching { XposedHelpers.setObjectField(view, "f", null) }
-                            if (gdfLogged.incrementAndGet() <= 12) {
-                                XposedBridge.log("$TAG MorphAnimView.gdf() null-parent -> committed listener=${listener?.javaClass?.name} err=${res?.exceptionOrNull()}")
-                            }
-                            param.result = null
-                        }
-                    }
-                })
-            }
-        }
-
+        // Snapshot targetSpan inside r7.gdk$gdd and r7.gdk$gdb constructors so it cannot mutate back to 1x1 during animation
+        val listenerSpanSnapshot = Collections.synchronizedMap(WeakHashMap<Any, IntArray>())
         for ((clsName, iconField, spanField) in listOf(
             Triple("r7.gdk\$gdd", "gdd", "gdb"),
             Triple("r7.gdk\$gdb", "gde", "gdc")
@@ -673,7 +675,30 @@ class MorphIconHook : IXposedHookLoadPackage {
             if (listenerCls != null) {
                 val commitLogged = AtomicInteger(0)
                 runCatching {
+                    XposedBridge.hookAllConstructors(listenerCls, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val self = param.thisObject ?: return
+                            val span = runCatching { XposedHelpers.getObjectField(self, spanField) }.getOrNull() ?: return
+                            val cx = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrDefault(0)
+                            val cy = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrDefault(0)
+                            val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                            val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                            listenerSpanSnapshot[self] = intArrayOf(cx, cy, sx, sy)
+                            val cloned = cloneU7Gdw(span, cx, cy, sx, sy)
+                            runCatching { XposedHelpers.setObjectField(self, spanField, cloned) }
+                        }
+                    })
+                }
+                runCatching {
                     XposedBridge.hookAllMethods(listenerCls, "gda", object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val self = param.thisObject ?: return
+                            val snap = listenerSpanSnapshot[self] ?: return
+                            val span = runCatching { XposedHelpers.getObjectField(self, spanField) }.getOrNull() ?: return
+                            val cloned = cloneU7Gdw(span, snap[0], snap[1], snap[2], snap[3])
+                            runCatching { XposedHelpers.setObjectField(self, spanField, cloned) }
+                        }
+
                         override fun afterHookedMethod(param: MethodHookParam) {
                             val self = param.thisObject ?: return
                             val iconView = runCatching { XposedHelpers.getObjectField(self, iconField) as? View }.getOrNull()
@@ -682,6 +707,18 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 XposedBridge.log("$TAG $clsName.gda() committed span=$span icon=${iconView?.javaClass?.simpleName}")
                             }
                             iconView?.post {
+                                val lp = iconView.layoutParams
+                                if (lp != null && span != null) {
+                                    val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                                    val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                                    for (fName in listOf("cellHSpan", "spanX")) {
+                                        runCatching { XposedHelpers.setIntField(lp, fName, sx) }
+                                    }
+                                    for (fName in listOf("cellVSpan", "spanY")) {
+                                        runCatching { XposedHelpers.setIntField(lp, fName, sy) }
+                                    }
+                                    iconView.layoutParams = lp
+                                }
                                 iconView.requestLayout()
                                 (iconView.parent as? View)?.requestLayout()
                             }
