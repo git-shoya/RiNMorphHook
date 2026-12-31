@@ -47,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.30 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.31 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -781,6 +781,58 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (morphResizeHelperClass != null) {
             runCatching {
                 XposedBridge.hookAllMethods(morphResizeHelperClass, "gdg", folderAnimScopeHook)
+            }
+        }
+
+        // v8.31: Restore MorphItemIcon clickability when stuck in morph/resize state & expand multi-cell draw bounds
+        if (morphIconClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(morphIconClass, "onTouchEvent", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val iconView = param.thisObject as? View ?: return
+                        val ev = param.args.getOrNull(0) as? android.view.MotionEvent ?: return
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull()
+                        val playing = presenter?.let { runCatching { XposedHelpers.callMethod(it, "I5") as? Boolean }.getOrNull() } == true
+                        val d2 = runCatching { XposedHelpers.getBooleanField(iconView, "D2") }.getOrDefault(false)
+                        if (playing && !d2) {
+                            runCatching { XposedHelpers.callMethod(presenter, "N5", false) }
+                        }
+                        if (ev.actionMasked == android.view.MotionEvent.ACTION_UP && !d2) {
+                            runCatching { XposedHelpers.setBooleanField(iconView, "C2", false) }
+                        }
+                    }
+                })
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(morphIconClass, "onDraw", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val iconView = param.thisObject as? android.view.View ?: return
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
+                        val snap = presenterTargetSpan[presenter] ?: return
+                        val (_, _, sx, sy) = snap
+                        if (sx <= 1 && sy <= 1) return
+                        val lp = iconView.layoutParams ?: return
+                        val curGdl = runCatching { XposedHelpers.callMethod(lp, "gdl", sx) }.isSuccess
+                        val curGdm = runCatching { XposedHelpers.callMethod(lp, "gdm", sy) }.isSuccess
+                        if (curGdl && curGdm && iconView.width > 0 && iconView.height > 0) {
+                            val drawables = runCatching {
+                                @Suppress("UNCHECKED_CAST")
+                                XposedHelpers.callMethod(iconView, "getCompoundDrawables") as? Array<Drawable?>
+                            }.getOrNull()
+                            val d = drawables?.firstOrNull { it != null } ?: drawables?.getOrNull(1)
+                            if (d != null && d !is android.graphics.drawable.ColorDrawable) {
+                                val targetW = iconView.width
+                                val targetH = (iconView.height * 0.72f).toInt().coerceAtLeast(d.bounds.height())
+                                if (d.bounds.width() < targetW * 0.6f || d.bounds.height() < targetH * 0.6f) {
+                                    val side = minOf(targetW, targetH)
+                                    val left = (targetW - side) / 2
+                                    val top = ((iconView.height - side) / 2).coerceAtLeast(0)
+                                    d.setBounds(left, top, left + side, top + side)
+                                }
+                            }
+                        }
+                    }
+                })
             }
         }
 
