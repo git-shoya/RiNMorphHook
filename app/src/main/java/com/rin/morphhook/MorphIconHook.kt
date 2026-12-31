@@ -1,6 +1,10 @@
 package com.rin.morphhook
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.view.LayoutInflater
 import android.view.View
 import de.robv.android.xposed.IXposedHookLoadPackage
@@ -20,16 +24,14 @@ class MorphIconHook : IXposedHookLoadPackage {
         private const val TAG = "[RiN-MorphHook]"
         private val inIconFactory = ThreadLocal.withInitial { false }
         private val morphScopeDepth = ThreadLocal.withInitial { 0 }
+        private val folderAnimScopeDepth = ThreadLocal.withInitial { 0 }
         private val presenterSwapMap: MutableMap<Any, Any> =
             Collections.synchronizedMap(WeakHashMap())
 
         private val layoutSwapLogged = AtomicBoolean(false)
         private val presenterSwapLogged = AtomicBoolean(false)
         private val k5Logged = AtomicBoolean(false)
-        private val w8Logged = AtomicBoolean(false)
-        private val dragShowBtnLogged = AtomicBoolean(false)
-        private val doMorphLogged = AtomicBoolean(false)
-        private val j5LogCount = AtomicInteger(0)
+        private val drawableWrapLogged = AtomicBoolean(false)
         private val factoryLogCount = AtomicInteger(0)
 
         @Volatile
@@ -42,12 +44,13 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.7 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.8 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
         )
         val presenterClass = XposedHelpers.findClassIfExists("r7.gdk", cl)
+        val folderPresenterClass = XposedHelpers.findClassIfExists("pb.c0", cl)
         val basePresenterClass = XposedHelpers.findClassIfExists("r7.gdj", cl)
         val shortcutIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.ui.icon.ShortcutIcon", cl
@@ -56,7 +59,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             "com.bbk.launcher2.launcherIcon.data.info.gdh", cl
         )
 
-        // 1. Swap AppIcon layout -> morph_app_icon (0x7f0c010b) inside vb.gdf.gdd
+        // 1. Swap AppIcon layout -> morph_app_icon (0x7f0c010b) ONLY for desktop icons (OriginFolderIcon == null)
         val factoryClass = XposedHelpers.findClassIfExists("vb.gdf", cl)
         if (factoryClass != null) {
             XposedBridge.hookAllMethods(factoryClass, "gdd", object : XC_MethodHook() {
@@ -135,8 +138,6 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 presenterClass, view.context.applicationContext, view
                             )
                         }
-                    }.onFailure { err ->
-                        XposedBridge.log("$TAG Failed to instantiate r7.gdk: ${err.message}")
                     }.getOrNull() ?: return
 
                     presenterSwapMap[oldPresenter] = morphPresenter
@@ -184,7 +185,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             })
         }
 
-        // 3. Scope helper for MorphItemIcon / DragView / MorphIconPresenter / MorphResizeView
+        // 3. Scope helpers
         val scopeHook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 morphScopeDepth.set((morphScopeDepth.get() ?: 0) + 1)
@@ -196,7 +197,18 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        // 4. Enable r7.gdk.K5() (isSupportMorph) & r7.gdj.n2() (draw morph handle)
+        val folderAnimScopeHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                folderAnimScopeDepth.set((folderAnimScopeDepth.get() ?: 0) + 1)
+            }
+
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val next = (folderAnimScopeDepth.get() ?: 0) - 1
+                folderAnimScopeDepth.set(if (next > 0) next else 0)
+            }
+        }
+
+        // 4. Enable r7.gdk.K5(), wrap non-BitmapDrawable in r7.gdk.f(), and scope morph methods
         if (presenterClass != null) {
             XposedBridge.hookAllMethods(presenterClass, "K5", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -218,24 +230,77 @@ class MorphIconHook : IXposedHookLoadPackage {
                 }
             })
 
-            XposedBridge.hookAllMethods(presenterClass, "J5", object : XC_MethodHook() {
+            // Fix ClassCastException: u7.gds cannot be cast to BitmapDrawable in r7.gdk.P4()
+            XposedBridge.hookAllMethods(presenterClass, "f", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (j5LogCount.incrementAndGet() <= 5) {
-                        XposedBridge.log("$TAG r7.gdk.J5() -> ${param.result}")
+                    val drawable = param.result as? Drawable ?: return
+                    if (drawable is BitmapDrawable) return
+                    val self = param.thisObject ?: return
+                    val ctx = runCatching {
+                        XposedHelpers.getObjectField(self, "gda") as? Context
+                    }.getOrNull() ?: return
+
+                    val bitmap = runCatching {
+                        val gdjClass = XposedHelpers.findClassIfExists("u7.gdj", cl)
+                        if (gdjClass != null) {
+                            XposedHelpers.callStaticMethod(gdjClass, "gdg", drawable) as? Bitmap
+                        } else null
+                    }.getOrNull() ?: run {
+                        val w = drawable.intrinsicWidth.takeIf { it > 0 } ?: 144
+                        val h = drawable.intrinsicHeight.takeIf { it > 0 } ?: 144
+                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+                            val canvas = Canvas(bmp)
+                            drawable.setBounds(0, 0, w, h)
+                            drawable.draw(canvas)
+                        }
+                    }
+
+                    val wrapped = runCatching {
+                        val kClass = XposedHelpers.findClassIfExists(
+                            "com.bbk.launcher2.launcherCommon.util.k", cl
+                        )
+                        if (kClass != null) {
+                            XposedHelpers.newInstance(kClass, ctx.resources, bitmap) as? BitmapDrawable
+                        } else null
+                    }.getOrNull() ?: BitmapDrawable(ctx.resources, bitmap)
+
+                    param.result = wrapped
+                    if (drawableWrapLogged.compareAndSet(false, true)) {
+                        XposedBridge.log(
+                            "$TAG Wrapped ${drawable.javaClass.name} -> ${wrapped.javaClass.name}"
+                        )
                     }
                 }
             })
 
-            XposedBridge.hookAllMethods(presenterClass, "i", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (doMorphLogged.compareAndSet(false, true)) {
-                        XposedBridge.log("$TAG r7.gdk.i() (doMorph) triggered!")
-                    }
-                }
-            })
-
-            for (mName in listOf("O5", "t4", "i", "d5", "L5", "J5")) {
+            for (mName in listOf("O5", "t4", "i", "d5", "L5", "M5", "Z4", "S4", "P4", "J5")) {
                 runCatching { XposedBridge.hookAllMethods(presenterClass, mName, scopeHook) }
+            }
+        }
+
+        if (folderPresenterClass != null) {
+            for (mName in listOf("M5", "Z4", "S4", "P4", "i")) {
+                runCatching { XposedBridge.hookAllMethods(folderPresenterClass, mName, scopeHook) }
+            }
+        }
+
+        // 5. Fix NullPointerException in nb.gdk.gdd() when resizing folders
+        val folderMorphAnimClass = XposedHelpers.findClassIfExists("nb.gdk", cl)
+        if (folderMorphAnimClass != null) {
+            runCatching { XposedBridge.hookAllConstructors(folderMorphAnimClass, folderAnimScopeHook) }
+            runCatching { XposedBridge.hookAllMethods(folderMorphAnimClass, "gdh", folderAnimScopeHook) }
+            runCatching {
+                XposedBridge.hookAllMethods(folderMorphAnimClass, "gdd", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject ?: return
+                        val gdk = runCatching { XposedHelpers.getObjectField(self, "gdk") }.getOrNull()
+                        val gdl = runCatching { XposedHelpers.getObjectField(self, "gdl") }.getOrNull()
+                        if (gdk == null || gdl == null) {
+                            XposedBridge.log("$TAG nb.gdk.gdd() skipped null q7.gda layout")
+                            param.result = null
+                        }
+                    }
+                })
             }
         }
 
@@ -256,31 +321,15 @@ class MorphIconHook : IXposedHookLoadPackage {
         }
 
         if (morphIconClass != null) {
-            for (mName in listOf("W8", "X8", "Z8", "P8", "onTouchEvent")) {
+            for (mName in listOf("W8", "X8", "Z8", "P8", "Q8", "onTouchEvent")) {
                 runCatching { XposedBridge.hookAllMethods(morphIconClass, mName, scopeHook) }
             }
-            XposedBridge.hookAllMethods(morphIconClass, "W8", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (w8Logged.compareAndSet(false, true)) {
-                        XposedBridge.log("$TAG MorphItemIcon.W8() called (caller=${param.args.getOrNull(1)})")
-                    }
-                }
-            })
         }
 
         val dragViewClass = XposedHelpers.findClassIfExists("com.bbk.launcher2.ui.dragndrop.gdj", cl)
         if (dragViewClass != null) {
             runCatching { XposedBridge.hookAllConstructors(dragViewClass, scopeHook) }
             runCatching { XposedBridge.hookAllMethods(dragViewClass, "showMorphBtn", scopeHook) }
-            runCatching {
-                XposedBridge.hookAllMethods(dragViewClass, "showMorphBtn", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (dragShowBtnLogged.compareAndSet(false, true)) {
-                            XposedBridge.log("$TAG DragView.showMorphBtn() triggered!")
-                        }
-                    }
-                })
-            }
         }
 
         val resizeViewClass = XposedHelpers.findClassIfExists(
@@ -290,13 +339,6 @@ class MorphIconHook : IXposedHookLoadPackage {
             // Do NOT scope gdj() so u7.gdq.gdi() keeps Global ROM's active layout ID
             for (mName in listOf("gdi", "gdb")) {
                 runCatching { XposedBridge.hookAllMethods(resizeViewClass, mName, scopeHook) }
-            }
-            runCatching {
-                XposedBridge.hookAllMethods(resizeViewClass, "gdj", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        XposedBridge.log("$TAG MorphResizeView.gdj() opened")
-                    }
-                })
             }
         }
 
@@ -311,7 +353,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (param.throwable is NullPointerException) {
                             val fallbackSize = runCatching {
-                                val u7Gdd = XposedHelpers.findClass("u7.gdd", cl)
+                                val u7Gdd = XposedHelpers.findClassIfExists("u7.gdd", cl)
                                 val env = XposedHelpers.callStaticMethod(u7Gdd, "gdq")
                                 XposedHelpers.callMethod(env, "c1") as Int
                             }.getOrDefault(144)
@@ -325,7 +367,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Bypass h0(), Za(), and gm.gda.x() ONLY inside morph methods
+        // 6. Bypass h0(), Za(), and gm.gda.x() ONLY inside morph methods; bypass gm.gda.y() ONLY inside nb.gdk
         val envMainClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.environment.LauncherEnvironmentManagerMain", cl
         )
@@ -355,6 +397,17 @@ class MorphIconHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if ((morphScopeDepth.get() ?: 0) > 0) {
                             param.result = false
+                        }
+                    }
+                })
+            }
+            gmGdaClass.declaredMethods.firstOrNull {
+                it.name == "y" && it.parameterTypes.isEmpty() && !Modifier.isAbstract(it.modifiers)
+            }?.let { m ->
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if ((folderAnimScopeDepth.get() ?: 0) > 0) {
+                            param.result = true
                         }
                     }
                 })
