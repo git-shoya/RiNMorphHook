@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.19 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.20 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -548,6 +548,54 @@ class MorphIconHook : IXposedHookLoadPackage {
                             if (container == -100L || container == -101L) {
                                 param.result = true
                             }
+                        }
+                    }
+                })
+            }
+        }
+
+        // Hook pb.c0.M5() to trace and apply folder span/LayoutParams updates
+        val folderPresenterClass = XposedHelpers.findClassIfExists("pb.c0", cl)
+        if (folderPresenterClass != null) {
+            val m5Logged = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(folderPresenterClass, "M5", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val span = param.args.getOrNull(0)
+                        val folderView = param.args.getOrNull(1) as? View
+                        if (m5Logged.incrementAndGet() <= 12) {
+                            XposedBridge.log("$TAG pb.c0.M5() before span=$span folder=${folderView?.javaClass?.simpleName}")
+                        }
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val span = param.args.getOrNull(0) ?: return
+                        val folderView = param.args.getOrNull(1) as? View ?: return
+                        val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrNull() ?: return
+                        val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrNull() ?: return
+                        val info = runCatching { XposedHelpers.callMethod(folderView, "getInfo") }.getOrNull()
+                        if (info != null) {
+                            runCatching { XposedHelpers.setIntField(info, "spanX", sx) }
+                            runCatching { XposedHelpers.setIntField(info, "spanY", sy) }
+                            runCatching { XposedHelpers.callMethod(info, "setSpanX", sx) }
+                            runCatching { XposedHelpers.callMethod(info, "setSpanY", sy) }
+                        }
+                        folderView.post {
+                            val lp = folderView.layoutParams
+                            if (lp != null) {
+                                for (f in listOf("cellHSpan", "spanX")) runCatching { XposedHelpers.setIntField(lp, f, sx) }
+                                for (f in listOf("cellVSpan", "spanY")) runCatching { XposedHelpers.setIntField(lp, f, sy) }
+                                folderView.layoutParams = lp
+                            }
+                            val parent = folderView.parent as? ViewGroup
+                            if (parent != null) {
+                                runCatching { XposedHelpers.callMethod(parent, "onItemLayoutParamsChanged", folderView) }
+                                parent.requestLayout()
+                            }
+                            folderView.requestLayout()
+                        }
+                        if (m5Logged.get() <= 12) {
+                            XposedBridge.log("$TAG pb.c0.M5() after -> applied ${sx}x${sy} info=${info != null}")
                         }
                     }
                 })
