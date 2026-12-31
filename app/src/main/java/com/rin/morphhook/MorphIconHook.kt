@@ -45,7 +45,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.24 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.25 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -265,10 +265,58 @@ class MorphIconHook : IXposedHookLoadPackage {
                         } else null
                     }.getOrNull() ?: BitmapDrawable(ctx.resources, bitmap)
 
-                    param.result = wrapped
+                    var finalDrawable: BitmapDrawable = wrapped
+                    val spanArg = param.args.getOrNull(0)
+                    val sx = if (spanArg != null) runCatching { XposedHelpers.getIntField(spanArg, "gdc") }.getOrDefault(1) else 1
+                    val sy = if (spanArg != null) runCatching { XposedHelpers.getIntField(spanArg, "gdd") }.getOrDefault(1) else 1
+                    if ((sx > 1 || sy > 1) && finalDrawable.intrinsicWidth <= 180 && finalDrawable.intrinsicHeight <= 180) {
+                        val cellLayout = runCatching { XposedHelpers.callMethod(self, "k5") }.getOrNull()
+                        val cellW = (if (cellLayout != null) runCatching { XposedHelpers.callMethod(cellLayout, "getCellWidth") as? Int }.getOrNull() else null) ?: 180
+                        val cellH = (if (cellLayout != null) runCatching { XposedHelpers.callMethod(cellLayout, "getCellHeight") as? Int }.getOrNull() else null) ?: 210
+                        val gapW = (if (cellLayout != null) runCatching { XposedHelpers.callMethod(cellLayout, "getWidthGap") as? Int }.getOrNull() else null) ?: 16
+                        val gapH = (if (cellLayout != null) runCatching { XposedHelpers.callMethod(cellLayout, "getHeightGap") as? Int }.getOrNull() else null) ?: 16
+                        val cardW = (cellW * sx + gapW * (sx - 1)).coerceAtLeast(160)
+                        val cardH = (cellH * sy + gapH * (sy - 1)).coerceAtLeast(160)
+                        val nativeCard = runCatching {
+                            val comp = XposedHelpers.callMethod(self, "getComponentName") as? android.content.ComponentName
+                            if (comp != null) {
+                                XposedHelpers.callStaticMethod(
+                                    presenterClass, "e4",
+                                    self, false, comp.packageName, comp.className, sx, sy, 0, 1
+                                ) as? Bitmap
+                            } else null
+                        }.getOrNull()
+                        val cardBmp = nativeCard ?: Bitmap.createBitmap(cardW, cardH, Bitmap.Config.ARGB_8888).also { bmp ->
+                            val c = Canvas(bmp)
+                            val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                                color = android.graphics.Color.argb(68, 255, 255, 255)
+                            }
+                            val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                                style = android.graphics.Paint.Style.STROKE
+                                strokeWidth = 2f
+                                color = android.graphics.Color.argb(95, 255, 255, 255)
+                            }
+                            val pad = 8f
+                            val radius = 44f
+                            val rect = android.graphics.RectF(pad, pad, cardW - pad, cardH - pad)
+                            c.drawRoundRect(rect, radius, radius, bgPaint)
+                            c.drawRoundRect(rect, radius, radius, borderPaint)
+                            val iconSide = minOf(cardW, cardH) * 56 / 100
+                            val left = (cardW - iconSide) / 2
+                            val top = (cardH - iconSide) / 2
+                            finalDrawable.setBounds(left, top, left + iconSide, top + iconSide)
+                            finalDrawable.draw(c)
+                        }
+                        val cardWrapped = runCatching {
+                            val kClass = XposedHelpers.findClassIfExists("com.bbk.launcher2.launcherCommon.util.k", cl)
+                            if (kClass != null) XposedHelpers.newInstance(kClass, ctx.resources, cardBmp) as? BitmapDrawable else null
+                        }.getOrNull() ?: BitmapDrawable(ctx.resources, cardBmp)
+                        finalDrawable = cardWrapped
+                    }
+                    param.result = finalDrawable
                     if (drawableWrapLogged.compareAndSet(false, true)) {
                         XposedBridge.log(
-                            "$TAG Wrapped ${drawable.javaClass.name} -> ${wrapped.javaClass.name}"
+                            "$TAG Wrapped ${drawable.javaClass.name} -> ${finalDrawable.javaClass.name} (${finalDrawable.intrinsicWidth}x${finalDrawable.intrinsicHeight})"
                         )
                     }
                 }
@@ -533,6 +581,113 @@ class MorphIconHook : IXposedHookLoadPackage {
                         }
                     }
                 })
+            }
+        }
+
+        // 4c. Enable tap-to-resize shape cycling in r7.gdk.f5() and guard MorphAnimView.gdf() completion
+        if (presenterClass != null) {
+            val f5Logged = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(presenterClass, "f5", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val curRes = param.result as? Int ?: -1
+                        if (curRes >= 0) return
+                        val self = param.thisObject ?: return
+                        val span = param.args.getOrNull(0) ?: return
+                        val cellLayout = runCatching { XposedHelpers.callMethod(self, "k5") }.getOrNull() ?: return
+                        val iconView = runCatching { XposedHelpers.callMethod(self, "C5") }.getOrNull() ?: return
+                        val cx = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrDefault(0)
+                        val cy = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrDefault(0)
+                        val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                        val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                        val maxX = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountX") as? Int }.getOrNull() ?: 5
+                        val maxY = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountY") as? Int }.getOrNull() ?: 7
+
+                        val cycle = listOf(1 to 1, 2 to 1, 1 to 2, 2 to 2)
+                        val startIdx = cycle.indexOfFirst { it.first == sx && it.second == sy }.let { if (it >= 0) it + 1 else 1 }
+                        for (offset in 0 until cycle.size) {
+                            val (nsx, nsy) = cycle[(startIdx + offset) % cycle.size]
+                            if (nsx == sx && nsy == sy) continue
+                            val ncx = cx.coerceIn(0, (maxX - nsx).coerceAtLeast(0))
+                            val ncy = cy.coerceIn(0, (maxY - nsy).coerceAtLeast(0))
+                            runCatching {
+                                XposedHelpers.setIntField(span, "gda", ncx)
+                                XposedHelpers.setIntField(span, "gdb", ncy)
+                                XposedHelpers.setIntField(span, "gdc", nsx)
+                                XposedHelpers.setIntField(span, "gdd", nsy)
+                            }
+                            val fits = runCatching {
+                                XposedHelpers.callMethod(cellLayout, "a", iconView, span) as? Boolean
+                            }.getOrNull() == true
+                            if (fits) {
+                                val nextShape = nsx + nsy * 2
+                                param.result = nextShape
+                                if (f5Logged.incrementAndGet() <= 12) {
+                                    XposedBridge.log("$TAG r7.gdk.f5() cycled ($cx,$cy:${sx}x${sy}) -> ($ncx,$ncy:${nsx}x${nsy}) shape=$nextShape")
+                                }
+                                return
+                            }
+                        }
+                        // Restore original span if none fit
+                        runCatching {
+                            XposedHelpers.setIntField(span, "gda", cx)
+                            XposedHelpers.setIntField(span, "gdb", cy)
+                            XposedHelpers.setIntField(span, "gdc", sx)
+                            XposedHelpers.setIntField(span, "gdd", sy)
+                        }
+                    }
+                })
+            }
+        }
+
+        val morphAnimViewClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.launcherIcon.morph.MorphAnimView", cl
+        )
+        if (morphAnimViewClass != null) {
+            val gdfLogged = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(morphAnimViewClass, "gdf", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val view = param.thisObject as? View ?: return
+                        if (view.parent == null) {
+                            runCatching { (XposedHelpers.getObjectField(view, "gdb") as? Drawable)?.alpha = 255 }
+                            runCatching { (XposedHelpers.getObjectField(view, "gdc") as? Drawable)?.alpha = 255 }
+                            val listener = runCatching { XposedHelpers.getObjectField(view, "f") }.getOrNull()
+                            val res = if (listener != null) runCatching { XposedHelpers.callMethod(listener, "gda") } else null
+                            runCatching { XposedHelpers.setObjectField(view, "f", null) }
+                            if (gdfLogged.incrementAndGet() <= 12) {
+                                XposedBridge.log("$TAG MorphAnimView.gdf() null-parent -> committed listener=${listener?.javaClass?.name} err=${res?.exceptionOrNull()}")
+                            }
+                            param.result = null
+                        }
+                    }
+                })
+            }
+        }
+
+        for ((clsName, iconField, spanField) in listOf(
+            Triple("r7.gdk\$gdd", "gdd", "gdb"),
+            Triple("r7.gdk\$gdb", "gde", "gdc")
+        )) {
+            val listenerCls = XposedHelpers.findClassIfExists(clsName, cl)
+            if (listenerCls != null) {
+                val commitLogged = AtomicInteger(0)
+                runCatching {
+                    XposedBridge.hookAllMethods(listenerCls, "gda", object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val self = param.thisObject ?: return
+                            val iconView = runCatching { XposedHelpers.getObjectField(self, iconField) as? View }.getOrNull()
+                            val span = runCatching { XposedHelpers.getObjectField(self, spanField) }.getOrNull()
+                            if (commitLogged.incrementAndGet() <= 12) {
+                                XposedBridge.log("$TAG $clsName.gda() committed span=$span icon=${iconView?.javaClass?.simpleName}")
+                            }
+                            iconView?.post {
+                                iconView.requestLayout()
+                                (iconView.parent as? View)?.requestLayout()
+                            }
+                        }
+                    })
+                }
             }
         }
 
