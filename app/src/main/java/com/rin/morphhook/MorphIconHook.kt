@@ -604,6 +604,19 @@ class MorphIconHook : IXposedHookLoadPackage {
                                     }
                                 }
                                 runCatching {
+                                    val id = XposedHelpers.getLongField(info, "id")
+                                    val resolver = folderView.context.contentResolver
+                                    val uri = android.net.Uri.parse("content://com.android.launcher3.settings/favorites/$id")
+                                    val cv = android.content.ContentValues().apply {
+                                        put("spanX", sx)
+                                        put("spanY", sy)
+                                    }
+                                    val updated = resolver.update(uri, cv, null, null)
+                                    if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder db update id=$id -> $updated")
+                                }.onFailure {
+                                    if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder db err=${it.javaClass.simpleName}:${it.message}")
+                                }
+                                runCatching {
                                     val ws = parent.parent as? android.view.ViewGroup
                                     if (ws != null && info != null) {
                                         XposedHelpers.callMethod(ws, "updateItem", cellX, cellY, sx, sy, info)
