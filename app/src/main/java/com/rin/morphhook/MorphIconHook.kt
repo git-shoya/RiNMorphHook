@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.8 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.9 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -281,6 +281,60 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (folderPresenterClass != null) {
             for (mName in listOf("M5", "Z4", "S4", "P4", "i")) {
                 runCatching { XposedBridge.hookAllMethods(folderPresenterClass, mName, scopeHook) }
+            }
+        }
+
+        // 4b. Implement r1.gda.B2 logic on BaseCellLayout.a() so Global CellLayout validates morph spans
+        val baseCellLayoutClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.launcherCommon.ui.BaseCellLayout", cl
+        )
+        val exploreCellLayoutClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.exploredesktop.ui.ExploreCellLayout", cl
+        )
+        if (baseCellLayoutClass != null) {
+            val cellLayoutALogged = AtomicBoolean(false)
+            XposedBridge.hookAllMethods(baseCellLayoutClass, "a", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val cellLayout = param.thisObject ?: return
+                    if (exploreCellLayoutClass != null && exploreCellLayoutClass.isInstance(cellLayout)) {
+                        return
+                    }
+                    val itemView = param.args.getOrNull(0) ?: return
+                    val targetSpan = param.args.getOrNull(1) ?: return
+                    val currentSpan = runCatching {
+                        XposedHelpers.callMethod(itemView, "getCellAndSpan")
+                    }.getOrNull() ?: return
+                    val presenter = runCatching {
+                        XposedHelpers.callMethod(cellLayout, "getPresenter")
+                    }.getOrNull() ?: return
+                    val gridOccupancy = runCatching {
+                        XposedHelpers.callMethod(presenter, "getGridOccupancy")
+                    }.getOrNull() ?: return
+
+                    runCatching {
+                        XposedHelpers.callMethod(gridOccupancy, "gdu", currentSpan, false)
+                    }
+                    val canFit = runCatching {
+                        (XposedHelpers.callMethod(presenter, "B1", targetSpan) as? Boolean) ?: false
+                    }.getOrDefault(false)
+                    if (!canFit) {
+                        runCatching {
+                            XposedHelpers.callMethod(gridOccupancy, "gdu", currentSpan, true)
+                        }
+                    }
+                    param.result = canFit
+                    if (cellLayoutALogged.compareAndSet(false, true)) {
+                        XposedBridge.log("$TAG BaseCellLayout.a() validated target span -> $canFit")
+                    }
+                }
+            })
+        }
+
+        // Allow 1x2 and 2x1 folder resize snap candidates in q1.gda.gdg()
+        val morphResizeHelperClass = XposedHelpers.findClassIfExists("q1.gda", cl)
+        if (morphResizeHelperClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(morphResizeHelperClass, "gdg", folderAnimScopeHook)
             }
         }
 
