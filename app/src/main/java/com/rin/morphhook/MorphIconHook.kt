@@ -45,7 +45,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.21 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.22 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -592,12 +592,31 @@ class MorphIconHook : IXposedHookLoadPackage {
                             }
                             val parent = folderView.parent as? android.view.ViewGroup
                             if (parent != null) {
-                                runCatching { XposedHelpers.callMethod(parent, "markCellsAsOccupiedForView", folderView) }
-                                runCatching { XposedHelpers.callMethod(parent, "onItemLayoutParamsChanged", folderView) }
-                                runCatching { XposedHelpers.callMethod(parent, "commitTempPlacement") }
+                                val cellX = runCatching { XposedHelpers.getIntField(lp, "cellX") }.getOrElse {
+                                    runCatching { XposedHelpers.getIntField(info, "cellX") }.getOrDefault(0)
+                                }
+                                val cellY = runCatching { XposedHelpers.getIntField(lp, "cellY") }.getOrElse {
+                                    runCatching { XposedHelpers.getIntField(info, "cellY") }.getOrDefault(0)
+                                }
+                                for (m in listOf("markCellsAsOccupiedForView", "onItemLayoutParamsChanged", "commitTempPlacement")) {
+                                    runCatching { XposedHelpers.callMethod(parent, m, folderView) }.onFailure {
+                                        if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder $m err=${it.javaClass.simpleName}")
+                                    }
+                                }
+                                runCatching {
+                                    val ws = parent.parent as? android.view.ViewGroup
+                                    if (ws != null && info != null) {
+                                        XposedHelpers.callMethod(ws, "updateItem", cellX, cellY, sx, sy, info)
+                                    }
+                                }
+                                val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(parent.width.coerceAtLeast(1), android.view.View.MeasureSpec.EXACTLY)
+                                val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(parent.height.coerceAtLeast(1), android.view.View.MeasureSpec.EXACTLY)
+                                runCatching { parent.measure(wSpec, hSpec) }
+                                runCatching { parent.layout(parent.left, parent.top, parent.right, parent.bottom) }
                                 parent.invalidate()
                                 parent.requestLayout()
                             }
+                            runCatching { XposedHelpers.callMethod(folderView, "invalidatePreview") }
                             folderView.invalidate()
                             folderView.requestLayout()
                         }
