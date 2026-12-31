@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.16 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.17 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -366,7 +366,9 @@ class MorphIconHook : IXposedHookLoadPackage {
             runCatching {
                 XposedBridge.hookAllMethods(Bitmap::class.java, "createBitmap", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if ((morphScopeDepth.get() ?: 0) <= 0) return
+                        val inMorph = (morphScopeDepth.get() ?: 0) > 0 ||
+                            Throwable().stackTrace.any { it.className.startsWith("r7.gdk") || it.className.startsWith("com.bbk.launcher2.") }
+                        if (!inMorph) return
                         val args = param.args
                         if (args.size >= 5 && args[0] is Bitmap &&
                             args[1] is Int && args[2] is Int && args[3] is Int && args[4] is Int
@@ -388,8 +390,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                             if (y + h > srcBmp.height) { h = (srcBmp.height - y).coerceAtLeast(1); changed = true }
                             if (changed) {
                                 args[1] = x; args[2] = y; args[3] = w; args[4] = h
-                                if (bmpClampLogged.incrementAndGet() <= 10) {
-                                    XposedBridge.log("$TAG Clamped Bitmap.createBitmap crop -> ($x,$y,${w}x${h}) of ${srcBmp.width}x${srcBmp.height}")
+                                if (bmpClampLogged.incrementAndGet() <= 15) {
+                                    XposedBridge.log("$TAG Clamped Bitmap.createBitmap(${args.size}) -> ($x,$y,${w}x${h}) of ${srcBmp.width}x${srcBmp.height}")
                                 }
                             }
                         }
