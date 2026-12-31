@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.14 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.15 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -372,9 +372,37 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        val errObj = param.throwable
                         if (p4Logged.get() <= 12) {
-                            val err = param.throwable?.let { "${it.javaClass.simpleName}:${it.message}" } ?: "none"
+                            val err = errObj?.let { "${it.javaClass.simpleName}:${it.message}" } ?: "none"
                             XposedBridge.log("$TAG r7.gdk.P4() -> ${param.result} err=$err")
+                        }
+                        if (errObj is IllegalArgumentException) {
+                            val frame = errObj.stackTrace.firstOrNull()?.toString() ?: "unknown"
+                            XposedBridge.log("$TAG P4 IllegalArgumentException at $frame")
+                            val self = param.thisObject ?: return
+                            val targetSpan = param.args.getOrNull(0) ?: return
+                            param.throwable = null
+                            param.result = true
+                            runCatching { XposedHelpers.callMethod(self, "d5", targetSpan) }
+                            runCatching {
+                                val view = XposedHelpers.getObjectField(
+                                    XposedHelpers.getObjectField(self, "gdb")?.let { self }, "gdb"
+                                )
+                            }
+                            runCatching {
+                                val basePresenter = XposedHelpers.getObjectField(self, "gdb") as? android.view.View
+                                val cellLayoutCls = XposedHelpers.findClassIfExists(
+                                    "com.bbk.launcher2.launcherCommon.ui.BaseCellLayout", cl
+                                )
+                                val utilCls = XposedHelpers.findClassIfExists("u7.gdr", cl)
+                                val cellLayout = if (basePresenter != null && cellLayoutCls != null && utilCls != null) {
+                                    XposedHelpers.callStaticMethod(utilCls, "gdl", basePresenter, cellLayoutCls)
+                                } else null
+                                if (cellLayout != null) {
+                                    XposedHelpers.callMethod(cellLayout, "d0", targetSpan, true)
+                                }
+                            }
                         }
                     }
                 })
