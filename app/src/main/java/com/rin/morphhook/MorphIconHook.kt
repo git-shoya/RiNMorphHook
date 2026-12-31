@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.12 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.13 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -354,6 +354,22 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 }
             })
+        }
+
+        // Trace P4/Z4 target spans and verify whether MorphItemIcon actually commits a new span
+        val r7GdkP4 = XposedHelpers.findClassIfExists("r7.gdk", cl)
+        if (r7GdkP4 != null) {
+            val p4Logged = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(r7GdkP4, "P4", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val span = param.args.getOrNull(0)
+                        if (p4Logged.incrementAndGet() <= 8) {
+                            XposedBridge.log("$TAG r7.gdk.P4() targetSpan=$span")
+                        }
+                    }
+                })
+            }
         }
 
         // Trace r7.gdk.i(), L5(), and M5() so we can confirm whether tap/drag reaches commit
