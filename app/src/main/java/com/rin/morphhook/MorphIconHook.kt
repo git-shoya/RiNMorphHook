@@ -45,7 +45,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.22 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.23 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -630,6 +630,22 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 parent.requestLayout()
                             }
                             runCatching { XposedHelpers.callMethod(folderView, "invalidatePreview") }
+                            runCatching {
+                                if (info != null) {
+                                    val id = XposedHelpers.getLongField(info, "id")
+                                    val resolver = folderView.context.contentResolver
+                                    val cv = android.content.ContentValues().apply {
+                                        put("spanX", sx)
+                                        put("spanY", sy)
+                                    }
+                                    for (auth in listOf("com.android.launcher3.settings", "com.bbk.launcher2.settings")) {
+                                        val uri = android.net.Uri.parse("content://$auth/favorites/$id")
+                                        val updated = runCatching { resolver.update(uri, cv, null, null) }.getOrElse { -1 }
+                                        if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder db [$auth] id=$id -> $updated")
+                                        if (updated > 0) break
+                                    }
+                                }
+                            }
                             folderView.invalidate()
                             folderView.requestLayout()
                         }
