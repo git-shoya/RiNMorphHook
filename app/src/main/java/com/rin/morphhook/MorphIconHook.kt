@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.10 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.11 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -330,14 +330,17 @@ class MorphIconHook : IXposedHookLoadPackage {
                         usedFallback = true
                     }
 
-                    if (usedFallback) {
+                    if (usedFallback || !canFit) {
                         val cx = runCatching { XposedHelpers.getIntField(targetSpan, "gda") }.getOrDefault(0)
                         val cy = runCatching { XposedHelpers.getIntField(targetSpan, "gdb") }.getOrDefault(0)
                         val sx = runCatching { XposedHelpers.getIntField(targetSpan, "gdc") }.getOrDefault(1)
                         val sy = runCatching { XposedHelpers.getIntField(targetSpan, "gdd") }.getOrDefault(1)
                         val maxX = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountX") as? Int }.getOrNull() ?: 5
                         val maxY = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountY") as? Int }.getOrNull() ?: 7
-                        canFit = (cx >= 0 && cy >= 0 && sx >= 1 && sy >= 1 && (cx + sx) <= maxX && (cy + sy) <= maxY)
+                        val boundsOk = (cx >= 0 && cy >= 0 && sx in 1..2 && sy in 1..2 && (cx + sx) <= maxX && (cy + sy) <= maxY)
+                        if (boundsOk) {
+                            canFit = true
+                        }
                     }
 
                     if (!canFit && gridOccupancy != null && currentSpan != null) {
