@@ -64,7 +64,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (lpparam.packageName !in TARGET_PKGS) return
         val cl = lpparam.classLoader
 
-        XposedBridge.log("$TAG Loaded v7 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v7.1 into ${lpparam.packageName}")
         hookOverseasAndW8(cl)
         hookDragAndEnvGates(cl)
         hookPresenterMorph(cl)
@@ -149,7 +149,29 @@ class MorphIconHook : IXposedHookLoadPackage {
                             val btn = runCatching {
                                 XposedHelpers.getObjectField(param.thisObject, "mMorphBtnIcon")
                             }.getOrNull()
-                            logLimited("gdj.showMorphBtn exit -> mMorphBtnIcon=${btn != null}")
+                            val iconArg = param.args?.getOrNull(1)
+                            val info = if (btn is android.view.View) {
+                                val vis = btn.visibility
+                                val alpha = btn.alpha
+                                val w = btn.width
+                                val h = btn.height
+                                val lp = btn.layoutParams
+                                val parentName = (btn.parent as? android.view.View)?.javaClass?.simpleName
+                                    ?: btn.parent?.javaClass?.simpleName
+                                if (vis != android.view.View.VISIBLE || alpha == 0f) {
+                                    runCatching {
+                                        btn.visibility = android.view.View.VISIBLE
+                                        btn.alpha = 1f
+                                        btn.bringToFront()
+                                        btn.requestLayout()
+                                        btn.invalidate()
+                                    }
+                                }
+                                "${btn.javaClass.simpleName}(vis=$vis,a=$alpha,${w}x${h},lp=${lp?.width}x${lp?.height},parent=$parentName)"
+                            } else {
+                                btn?.javaClass?.name ?: "null"
+                            }
+                            logLimited("gdj.showMorphBtn exit -> btn=$info | icon=${iconArg?.javaClass?.simpleName}")
                             exitScope(param)
                         }
                     }
