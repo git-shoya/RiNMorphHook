@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.11 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.12 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -354,6 +354,32 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 }
             })
+        }
+
+        // Trace r7.gdk.i(), L5(), and M5() so we can confirm whether tap/drag reaches commit
+        val r7GdkTrace = XposedHelpers.findClassIfExists("r7.gdk", cl)
+        if (r7GdkTrace != null) {
+            val iLogged = AtomicInteger(0)
+            val l5Logged = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(r7GdkTrace, "i", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (iLogged.incrementAndGet() <= 6) {
+                            XposedBridge.log("$TAG r7.gdk.i() entered")
+                        }
+                    }
+                })
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(r7GdkTrace, "L5", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val span = param.args.getOrNull(0)
+                        if (l5Logged.incrementAndGet() <= 8) {
+                            XposedBridge.log("$TAG r7.gdk.L5() span=$span")
+                        }
+                    }
+                })
+            }
         }
 
         // Allow J5() round-space check on desktop grid items when tapping handle
