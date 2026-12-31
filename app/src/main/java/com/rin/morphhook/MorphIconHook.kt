@@ -28,6 +28,8 @@ class MorphIconHook : IXposedHookLoadPackage {
         private val folderAnimScopeDepth = ThreadLocal.withInitial { 0 }
         private val presenterSwapMap: MutableMap<Any, Any> =
             Collections.synchronizedMap(WeakHashMap())
+        private val presenterTargetSpan: MutableMap<Any, IntArray> =
+            Collections.synchronizedMap(WeakHashMap())
 
         private val layoutSwapLogged = AtomicBoolean(false)
         private val presenterSwapLogged = AtomicBoolean(false)
@@ -45,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.27 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.29 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -815,6 +817,29 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (morphIconClass != null) {
             for (mName in listOf("W8", "X8", "Z8", "P8", "Q8", "onTouchEvent")) {
                 runCatching { XposedBridge.hookAllMethods(morphIconClass, mName, scopeHook) }
+            }
+        }
+
+        if (morphIconClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(morphIconClass, "Y8", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val iconView = param.thisObject as? View ?: return
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
+                        val snap = presenterTargetSpan[presenter] ?: return
+                        val (_, _, sx, sy) = snap
+                        val lp = iconView.layoutParams ?: return
+                        runCatching { XposedHelpers.callMethod(lp, "gdl", sx) }
+                        runCatching { XposedHelpers.callMethod(lp, "gdm", sy) }
+                        iconView.layoutParams = lp
+                        val info = runCatching { XposedHelpers.callMethod(presenter, "D5") }.getOrNull()
+                        if (info != null) {
+                            runCatching { XposedHelpers.callMethod(info, "setSpanX", sx) }
+                            runCatching { XposedHelpers.callMethod(info, "setSpanY", sy) }
+                            runCatching { XposedHelpers.callMethod(info, "setSpan", sx, sy) }
+                        }
+                    }
+                })
             }
         }
 
