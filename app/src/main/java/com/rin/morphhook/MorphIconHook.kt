@@ -42,6 +42,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         private const val EXTRA_ENTERED = "rin_v8_entered"
 
         private val inW8FirstCheck = ThreadLocal.withInitial { false }
+        private val iconFactoryScopeDepth = ThreadLocal.withInitial { 0 }
         private val appIconScopeDepth = ThreadLocal.withInitial { 0 }
         private val vgcLogged = AtomicBoolean(false)
         private val factoryLogCount = AtomicInteger(0)
@@ -72,7 +73,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (lpparam.packageName !in TARGET_PKGS) return
         val cl = lpparam.classLoader
 
-        XposedBridge.log("$TAG Loaded v8 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.1 into ${lpparam.packageName}")
         hookVgcAndIconFactory(cl)
         hookOverseasAndW8(cl)
         hookDragAndEnvGates(cl)
@@ -88,9 +89,11 @@ class MorphIconHook : IXposedHookLoadPackage {
                     VGC_GATE_METHOD,
                     object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            param.result = true
-                            if (vgcLogged.compareAndSet(false, true)) {
-                                XposedBridge.log("$TAG Bypassed VgcBroadcastReceiver.gdf() -> true")
+                            if ((iconFactoryScopeDepth.get() ?: 0) > 0) {
+                                param.result = true
+                                if (vgcLogged.compareAndSet(false, true)) {
+                                    XposedBridge.log("$TAG Bypassed VgcBroadcastReceiver.gdf() in vb.gdf.gdd -> true")
+                                }
                             }
                         }
                     }
@@ -107,7 +110,13 @@ class MorphIconHook : IXposedHookLoadPackage {
                     factoryClass,
                     ICON_CREATE_METHOD,
                     object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            iconFactoryScopeDepth.set((iconFactoryScopeDepth.get() ?: 0) + 1)
+                        }
+
                         override fun afterHookedMethod(param: MethodHookParam) {
+                            val next = (iconFactoryScopeDepth.get() ?: 0) - 1
+                            iconFactoryScopeDepth.set(if (next > 0) next else 0)
                             val view = param.result ?: return
                             if (factoryLogCount.incrementAndGet() <= 5) {
                                 XposedBridge.log("$TAG vb.gdf.gdd -> ${view.javaClass.name}")
