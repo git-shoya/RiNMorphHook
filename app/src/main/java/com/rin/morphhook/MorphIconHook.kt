@@ -45,7 +45,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.23 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.24 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -555,7 +555,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        // Hook pb.c0.M5() to trace and apply folder span/LayoutParams updates
+        // Trace pb.c0.M5() folder morph triggers
         val folderM5Class = XposedHelpers.findClassIfExists("pb.c0", cl)
         if (folderM5Class != null) {
             val m5Logged = AtomicInteger(0)
@@ -565,94 +565,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val span = param.args.getOrNull(0)
                         val folderView = param.args.getOrNull(1) as? View
                         if (m5Logged.incrementAndGet() <= 12) {
-                            XposedBridge.log("$TAG pb.c0.M5() before span=$span folder=${folderView?.javaClass?.simpleName}")
-                        }
-                    }
-
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val span = param.args.getOrNull(0) ?: return
-                        val folderView = param.args.getOrNull(1) as? View ?: return
-                        val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrNull() ?: return
-                        val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrNull() ?: return
-                        val info = runCatching { XposedHelpers.callMethod(folderView, "getInfo") }.getOrNull()
-                        if (info != null) {
-                            runCatching { XposedHelpers.setIntField(info, "spanX", sx) }
-                            runCatching { XposedHelpers.setIntField(info, "spanY", sy) }
-                            runCatching { XposedHelpers.callMethod(info, "setSpanX", sx) }
-                            runCatching { XposedHelpers.callMethod(info, "setSpanY", sy) }
-                        }
-                        fun applyFolderSpan() {
-                            val lp = folderView.layoutParams
-                            if (lp != null) {
-                                for (f in listOf("cellHSpan", "spanX")) runCatching { XposedHelpers.setIntField(lp, f, sx) }
-                                for (f in listOf("cellVSpan", "spanY")) runCatching { XposedHelpers.setIntField(lp, f, sy) }
-                                runCatching { XposedHelpers.setIntField(lp, "tmpSpanX", sx) }
-                                runCatching { XposedHelpers.setIntField(lp, "tmpSpanY", sy) }
-                                folderView.layoutParams = lp
-                            }
-                            val parent = folderView.parent as? android.view.ViewGroup
-                            if (parent != null) {
-                                val cellX = runCatching { XposedHelpers.getIntField(lp, "cellX") }.getOrElse {
-                                    runCatching { XposedHelpers.getIntField(info, "cellX") }.getOrDefault(0)
-                                }
-                                val cellY = runCatching { XposedHelpers.getIntField(lp, "cellY") }.getOrElse {
-                                    runCatching { XposedHelpers.getIntField(info, "cellY") }.getOrDefault(0)
-                                }
-                                for (m in listOf("markCellsAsOccupiedForView", "onItemLayoutParamsChanged", "commitTempPlacement")) {
-                                    runCatching { XposedHelpers.callMethod(parent, m, folderView) }.onFailure {
-                                        if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder $m err=${it.javaClass.simpleName}")
-                                    }
-                                }
-                                runCatching {
-                                    val id = XposedHelpers.getLongField(info, "id")
-                                    val resolver = folderView.context.contentResolver
-                                    val uri = android.net.Uri.parse("content://com.android.launcher3.settings/favorites/$id")
-                                    val cv = android.content.ContentValues().apply {
-                                        put("spanX", sx)
-                                        put("spanY", sy)
-                                    }
-                                    val updated = resolver.update(uri, cv, null, null)
-                                    if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder db update id=$id -> $updated")
-                                }.onFailure {
-                                    if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder db err=${it.javaClass.simpleName}:${it.message}")
-                                }
-                                runCatching {
-                                    val ws = parent.parent as? android.view.ViewGroup
-                                    if (ws != null && info != null) {
-                                        XposedHelpers.callMethod(ws, "updateItem", cellX, cellY, sx, sy, info)
-                                    }
-                                }
-                                val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(parent.width.coerceAtLeast(1), android.view.View.MeasureSpec.EXACTLY)
-                                val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(parent.height.coerceAtLeast(1), android.view.View.MeasureSpec.EXACTLY)
-                                runCatching { parent.measure(wSpec, hSpec) }
-                                runCatching { parent.layout(parent.left, parent.top, parent.right, parent.bottom) }
-                                parent.invalidate()
-                                parent.requestLayout()
-                            }
-                            runCatching { XposedHelpers.callMethod(folderView, "invalidatePreview") }
-                            runCatching {
-                                if (info != null) {
-                                    val id = XposedHelpers.getLongField(info, "id")
-                                    val resolver = folderView.context.contentResolver
-                                    val cv = android.content.ContentValues().apply {
-                                        put("spanX", sx)
-                                        put("spanY", sy)
-                                    }
-                                    for (auth in listOf("com.android.launcher3.settings", "com.bbk.launcher2.settings")) {
-                                        val uri = android.net.Uri.parse("content://$auth/favorites/$id")
-                                        val updated = runCatching { resolver.update(uri, cv, null, null) }.getOrElse { -1 }
-                                        if (m5Logged.get() <= 4) XposedBridge.log("$TAG folder db [$auth] id=$id -> $updated")
-                                        if (updated > 0) break
-                                    }
-                                }
-                            }
-                            folderView.invalidate()
-                            folderView.requestLayout()
-                        }
-                        applyFolderSpan()
-                        folderView.post { applyFolderSpan() }
-                        if (m5Logged.get() <= 12) {
-                            XposedBridge.log("$TAG pb.c0.M5() after -> applied ${sx}x${sy} info=${info != null}")
+                            XposedBridge.log("$TAG pb.c0.M5() span=$span folder=${folderView?.javaClass?.simpleName}")
                         }
                     }
                 })
@@ -679,7 +592,11 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val gdk = runCatching { XposedHelpers.getObjectField(self, "gdk") }.getOrNull()
                         val gdl = runCatching { XposedHelpers.getObjectField(self, "gdl") }.getOrNull()
                         if (gdk == null || gdl == null) {
-                            XposedBridge.log("$TAG nb.gdk.gdd() skipped null q7.gda layout")
+                            val listener = runCatching { XposedHelpers.getObjectField(self, "gdp") }.getOrNull()
+                            val commitRes = if (listener != null) {
+                                runCatching { XposedHelpers.callMethod(listener, "gda") }
+                            } else null
+                            XposedBridge.log("$TAG nb.gdk.gdd() null q7.gda -> committed listener=${listener?.javaClass?.name} err=${commitRes?.exceptionOrNull()}")
                             param.result = null
                         }
                     }
