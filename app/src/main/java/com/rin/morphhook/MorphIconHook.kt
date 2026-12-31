@@ -45,7 +45,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.26 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.27 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -409,6 +409,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         val r7GdkP4 = XposedHelpers.findClassIfExists("r7.gdk", cl)
         if (r7GdkP4 != null) {
             val p4Logged = AtomicInteger(0)
+            val lastRequestedSpan = java.util.concurrent.atomic.AtomicReference<IntArray>(null)
             val d5Logged = AtomicInteger(0)
             val d0Logged = AtomicInteger(0)
             val bmpClampLogged = AtomicInteger(0)
@@ -469,6 +470,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                         }
                         if (p4Logged.incrementAndGet() <= 12) {
                             XposedBridge.log("$TAG r7.gdk.P4() targetSpan=$span")
+                            if (span != null) { val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1); val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1); if (sx > 1 || sy > 1) lastRequestedSpan.set(intArrayOf(sx, sy)) }
                         }
                     }
 
