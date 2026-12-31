@@ -45,7 +45,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.20 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.21 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -581,20 +581,28 @@ class MorphIconHook : IXposedHookLoadPackage {
                             runCatching { XposedHelpers.callMethod(info, "setSpanX", sx) }
                             runCatching { XposedHelpers.callMethod(info, "setSpanY", sy) }
                         }
-                        folderView.post {
+                        fun applyFolderSpan() {
                             val lp = folderView.layoutParams
                             if (lp != null) {
                                 for (f in listOf("cellHSpan", "spanX")) runCatching { XposedHelpers.setIntField(lp, f, sx) }
                                 for (f in listOf("cellVSpan", "spanY")) runCatching { XposedHelpers.setIntField(lp, f, sy) }
+                                runCatching { XposedHelpers.setIntField(lp, "tmpSpanX", sx) }
+                                runCatching { XposedHelpers.setIntField(lp, "tmpSpanY", sy) }
                                 folderView.layoutParams = lp
                             }
                             val parent = folderView.parent as? android.view.ViewGroup
                             if (parent != null) {
+                                runCatching { XposedHelpers.callMethod(parent, "markCellsAsOccupiedForView", folderView) }
                                 runCatching { XposedHelpers.callMethod(parent, "onItemLayoutParamsChanged", folderView) }
+                                runCatching { XposedHelpers.callMethod(parent, "commitTempPlacement") }
+                                parent.invalidate()
                                 parent.requestLayout()
                             }
+                            folderView.invalidate()
                             folderView.requestLayout()
                         }
+                        applyFolderSpan()
+                        folderView.post { applyFolderSpan() }
                         if (m5Logged.get() <= 12) {
                             XposedBridge.log("$TAG pb.c0.M5() after -> applied ${sx}x${sy} info=${info != null}")
                         }
