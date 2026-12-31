@@ -28,6 +28,8 @@ class MorphIconHook : IXposedHookLoadPackage {
         private val folderAnimScopeDepth = ThreadLocal.withInitial { 0 }
         private val presenterSwapMap: MutableMap<Any, Any> =
             Collections.synchronizedMap(WeakHashMap())
+        private val presenterTargetSpan: MutableMap<Any, IntArray> =
+            Collections.synchronizedMap(WeakHashMap())
 
         private val layoutSwapLogged = AtomicBoolean(false)
         private val presenterSwapLogged = AtomicBoolean(false)
@@ -45,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.27 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.28 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -578,11 +580,20 @@ class MorphIconHook : IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(r7GdkTrace, "L5", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val span = param.args.getOrNull(0)
+                        val self = param.thisObject
+                        if (self != null && span != null) {
+                            val cx = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrDefault(0)
+                            val cy = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrDefault(0)
+                            val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                            val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                            if (sx > 1 || sy > 1) presenterTargetSpan[self] = intArrayOf(cx, cy, sx, sy)
+                        }
                         if (l5Logged.incrementAndGet() <= 8) {
                             XposedBridge.log("$TAG r7.gdk.L5() span=$span")
                         }
                     }
                 })
+            }
             }
         }
 
@@ -769,6 +780,29 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (morphResizeHelperClass != null) {
             runCatching {
                 XposedBridge.hookAllMethods(morphResizeHelperClass, "gdg", folderAnimScopeHook)
+            }
+        }
+
+        if (morphIconClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(morphIconClass, "Y8", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val iconView = param.thisObject as? View ?: return
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
+                        val snap = presenterTargetSpan[presenter] ?: return
+                        val (_, _, sx, sy) = snap
+                        val lp = iconView.layoutParams ?: return
+                        runCatching { XposedHelpers.callMethod(lp, "gdl", sx) }
+                        runCatching { XposedHelpers.callMethod(lp, "gdm", sy) }
+                        iconView.layoutParams = lp
+                        val info = runCatching { XposedHelpers.callMethod(presenter, "D5") }.getOrNull()
+                        if (info != null) {
+                            runCatching { XposedHelpers.callMethod(info, "setSpanX", sx) }
+                            runCatching { XposedHelpers.callMethod(info, "setSpanY", sy) }
+                            runCatching { XposedHelpers.callMethod(info, "setSpan", sx, sy) }
+                        }
+                    }
+                })
             }
         }
 
