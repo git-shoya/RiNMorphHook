@@ -38,6 +38,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         private val inW8FirstCheck = ThreadLocal.withInitial { false }
         private val appIconScopeDepth = ThreadLocal.withInitial { 0 }
         private val logBudget = AtomicInteger(0)
+        private val ctorLogged = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private fun logLimited(msg: String) {
             if (logBudget.incrementAndGet() <= 25) {
@@ -64,7 +65,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (lpparam.packageName !in TARGET_PKGS) return
         val cl = lpparam.classLoader
 
-        XposedBridge.log("$TAG Loaded v7.1 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v7.2 into ${lpparam.packageName}")
         hookOverseasAndW8(cl)
         hookDragAndEnvGates(cl)
         hookPresenterMorph(cl)
@@ -132,7 +133,12 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
 
             dragClass.declaredConstructors.forEach { ctor ->
-                runCatching { XposedBridge.hookMethod(ctor, dragScopeHook) }
+                runCatching {
+                    val unhooks = XposedBridge.hookMethod(ctor, dragScopeHook)
+                    if (ctorLogged.compareAndSet(false, true)) {
+                        XposedBridge.log("$TAG v7.2 hooked gdj ctor -> $unhooks")
+                    }
+                }
             }
 
             runCatching {
