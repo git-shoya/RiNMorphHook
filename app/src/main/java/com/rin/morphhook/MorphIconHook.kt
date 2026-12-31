@@ -47,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.32 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.33 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -781,6 +781,30 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (morphResizeHelperClass != null) {
             runCatching {
                 XposedBridge.hookAllMethods(morphResizeHelperClass, "gdg", folderAnimScopeHook)
+            }
+        }
+
+        // v8.33: Clear right-edge clipping on multi-cell MorphItemIcon and sync parent bounds
+        if (morphIconClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(morphIconClass, "onLayout", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val iconView = param.thisObject as? View ?: return
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
+                        val snap = presenterTargetSpan[presenter] ?: return
+                        val (_, _, sx, sy) = snap
+                        if (sx <= 1 && sy <= 1) return
+                        runCatching {
+                            iconView.clipToOutline = false
+                            XposedHelpers.callMethod(iconView, "setClipBounds", null as android.graphics.Rect?)
+                        }
+                        val parent = iconView.parent as? ViewGroup ?: return
+                        runCatching {
+                            parent.clipChildren = false
+                            parent.clipToPadding = false
+                        }
+                    }
+                })
             }
         }
 
