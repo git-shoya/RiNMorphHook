@@ -47,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.29 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.30 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -579,7 +579,17 @@ class MorphIconHook : IXposedHookLoadPackage {
             runCatching {
                 XposedBridge.hookAllMethods(r7GdkTrace, "L5", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject
                         val span = param.args.getOrNull(0)
+                        if (self != null && span != null) {
+                            val cx = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrDefault(0)
+                            val cy = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrDefault(0)
+                            val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                            val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                            if (sx > 1 || sy > 1) {
+                                presenterTargetSpan[self] = intArrayOf(cx, cy, sx, sy)
+                            }
+                        }
                         if (l5Logged.incrementAndGet() <= 8) {
                             XposedBridge.log("$TAG r7.gdk.L5() span=$span")
                         }
@@ -820,9 +830,51 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
+        val gdhInfoClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.launcherIcon.data.info.gdh", cl
+        )
+        if (gdhInfoClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(gdhInfoClass, "updateLocation", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (param.args.size < 3) return
+                        val info = param.thisObject ?: return
+                        val gdkArg = param.args[1] ?: return
+                        val match = presenterTargetSpan.entries.firstOrNull { (pres, _) ->
+                            runCatching { XposedHelpers.callMethod(pres, "D5") }.getOrNull() === info
+                        } ?: return
+                        val (cx, cy, sx, sy) = match.value
+                        runCatching {
+                            XposedHelpers.setIntField(gdkArg, "gda", cx)
+                            XposedHelpers.setIntField(gdkArg, "gdb", cy)
+                            XposedHelpers.setIntField(gdkArg, "gdc", sx)
+                            XposedHelpers.setIntField(gdkArg, "gdd", sy)
+                        }
+                    }
+                })
+            }
+        }
+
         if (morphIconClass != null) {
             runCatching {
                 XposedBridge.hookAllMethods(morphIconClass, "Y8", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val iconView = param.thisObject as? View ?: return
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
+                        val snap = presenterTargetSpan[presenter] ?: return
+                        val (cx, cy, sx, sy) = snap
+                        val spanArg = param.args.getOrNull(1)
+                        if (spanArg != null) {
+                            runCatching {
+                                XposedHelpers.setIntField(spanArg, "gda", cx)
+                                XposedHelpers.setIntField(spanArg, "gdb", cy)
+                                XposedHelpers.setIntField(spanArg, "gdc", sx)
+                                XposedHelpers.setIntField(spanArg, "gdd", sy)
+                            }
+                        }
+                        XposedBridge.log("$TAG Y8 before forced span=($cx,$cy:${sx}x${sy})")
+                    }
+
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val iconView = param.thisObject as? View ?: return
                         val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
@@ -837,6 +889,10 @@ class MorphIconHook : IXposedHookLoadPackage {
                             runCatching { XposedHelpers.callMethod(info, "setSpanX", sx) }
                             runCatching { XposedHelpers.callMethod(info, "setSpanY", sy) }
                             runCatching { XposedHelpers.callMethod(info, "setSpan", sx, sy) }
+                        }
+                        iconView.post {
+                            iconView.requestLayout()
+                            (iconView.parent as? View)?.requestLayout()
                         }
                     }
                 })
