@@ -126,7 +126,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 }
 
-                override fun afterHookedMethod(param: XC_MethodHook) {
+                override fun afterHookedMethod(param: MethodHookParam) {
                     exitScope(param)
                 }
             }
