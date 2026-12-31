@@ -47,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.31 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.32 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -781,6 +781,37 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (morphResizeHelperClass != null) {
             runCatching {
                 XposedBridge.hookAllMethods(morphResizeHelperClass, "gdg", folderAnimScopeHook)
+            }
+        }
+
+        // v8.32: Scale MorphItemIcon drawable to match committed multi-cell span (2x1, 1x2, 2x2)
+        if (morphIconClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(morphIconClass, "Y8", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val iconView = param.thisObject as? View ?: return
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
+                        val snap = presenterTargetSpan[presenter] ?: return
+                        val (_, _, sx, sy) = snap
+                        if (sx <= 1 && sy <= 1) return
+                        val d = param.args.getOrNull(0) as? BitmapDrawable ?: return
+                        val bmp = d.bitmap ?: return
+                        val cellLayout = runCatching { XposedHelpers.callMethod(presenter, "k5") }.getOrNull()
+                        val cellW = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellWidth") as? Int }.getOrNull() } ?: 180)
+                        val cellH = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellHeight") as? Int }.getOrNull() } ?: 210)
+                        val targetSide = (minOf(cellW * sx, cellH * sy) * 0.62f).toInt().coerceIn(bmp.width, 512)
+                        if (targetSide > bmp.width + 16) {
+                            val scaled = runCatching { Bitmap.createScaledBitmap(bmp, targetSide, targetSide, true) }.getOrNull()
+                            if (scaled != null) {
+                                val res = iconView.resources
+                                val newDrawable = BitmapDrawable(res, scaled)
+                                runCatching { XposedHelpers.callMethod(iconView, "setCompoundDrawablesFromCache", newDrawable) }
+                                runCatching { XposedHelpers.setObjectField(iconView, "gde", newDrawable) }
+                                iconView.invalidate()
+                            }
+                        }
+                    }
+                })
             }
         }
 
