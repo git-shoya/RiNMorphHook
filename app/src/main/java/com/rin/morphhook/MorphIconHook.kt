@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.15 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.16 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -362,6 +362,41 @@ class MorphIconHook : IXposedHookLoadPackage {
             val p4Logged = AtomicInteger(0)
             val d5Logged = AtomicInteger(0)
             val d0Logged = AtomicInteger(0)
+            val bmpClampLogged = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(Bitmap::class.java, "createBitmap", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if ((morphScopeDepth.get() ?: 0) <= 0) return
+                        val args = param.args
+                        if (args.size >= 5 && args[0] is Bitmap &&
+                            args[1] is Int && args[2] is Int && args[3] is Int && args[4] is Int
+                        ) {
+                            val srcBmp = args[0] as Bitmap
+                            if (srcBmp.isRecycled || srcBmp.width <= 0 || srcBmp.height <= 0) return
+                            var x = args[1] as Int
+                            var y = args[2] as Int
+                            var w = args[3] as Int
+                            var h = args[4] as Int
+                            var changed = false
+                            if (x < 0) { x = 0; changed = true }
+                            if (y < 0) { y = 0; changed = true }
+                            if (x >= srcBmp.width) { x = (srcBmp.width - 1).coerceAtLeast(0); changed = true }
+                            if (y >= srcBmp.height) { y = (srcBmp.height - 1).coerceAtLeast(0); changed = true }
+                            if (w <= 0) { w = 1; changed = true }
+                            if (h <= 0) { h = 1; changed = true }
+                            if (x + w > srcBmp.width) { w = (srcBmp.width - x).coerceAtLeast(1); changed = true }
+                            if (y + h > srcBmp.height) { h = (srcBmp.height - y).coerceAtLeast(1); changed = true }
+                            if (changed) {
+                                args[1] = x; args[2] = y; args[3] = w; args[4] = h
+                                if (bmpClampLogged.incrementAndGet() <= 10) {
+                                    XposedBridge.log("$TAG Clamped Bitmap.createBitmap crop -> ($x,$y,${w}x${h}) of ${srcBmp.width}x${srcBmp.height}")
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+
             runCatching {
                 XposedBridge.hookAllMethods(r7GdkP4, "P4", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
@@ -386,21 +421,20 @@ class MorphIconHook : IXposedHookLoadPackage {
                             param.result = true
                             runCatching { XposedHelpers.callMethod(self, "d5", targetSpan) }
                             runCatching {
-                                val view = XposedHelpers.getObjectField(
-                                    XposedHelpers.getObjectField(self, "gdb")?.let { self }, "gdb"
-                                )
-                            }
-                            runCatching {
-                                val basePresenter = XposedHelpers.getObjectField(self, "gdb") as? android.view.View
-                                val cellLayoutCls = XposedHelpers.findClassIfExists(
-                                    "com.bbk.launcher2.launcherCommon.ui.BaseCellLayout", cl
-                                )
-                                val utilCls = XposedHelpers.findClassIfExists("u7.gdr", cl)
-                                val cellLayout = if (basePresenter != null && cellLayoutCls != null && utilCls != null) {
-                                    XposedHelpers.callStaticMethod(utilCls, "gdl", basePresenter, cellLayoutCls)
-                                } else null
-                                if (cellLayout != null) {
-                                    XposedHelpers.callMethod(cellLayout, "d0", targetSpan, true)
+                                val iconView = XposedHelpers.callMethod(self, "C5") as? View
+                                val lp = iconView?.layoutParams
+                                if (lp != null) {
+                                    val sx = runCatching { XposedHelpers.getIntField(targetSpan, "gdc") }.getOrDefault(1)
+                                    val sy = runCatching { XposedHelpers.getIntField(targetSpan, "gdd") }.getOrDefault(1)
+                                    for (fName in listOf("cellHSpan", "spanX")) {
+                                        runCatching { XposedHelpers.setIntField(lp, fName, sx) }
+                                    }
+                                    for (fName in listOf("cellVSpan", "spanY")) {
+                                        runCatching { XposedHelpers.setIntField(lp, fName, sy) }
+                                    }
+                                    iconView.layoutParams = lp
+                                    iconView.requestLayout()
+                                    (iconView.parent as? View)?.requestLayout()
                                 }
                             }
                         }
