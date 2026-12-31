@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.13 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.14 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -360,15 +360,47 @@ class MorphIconHook : IXposedHookLoadPackage {
         val r7GdkP4 = XposedHelpers.findClassIfExists("r7.gdk", cl)
         if (r7GdkP4 != null) {
             val p4Logged = AtomicInteger(0)
+            val d5Logged = AtomicInteger(0)
+            val d0Logged = AtomicInteger(0)
             runCatching {
                 XposedBridge.hookAllMethods(r7GdkP4, "P4", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val span = param.args.getOrNull(0)
-                        if (p4Logged.incrementAndGet() <= 8) {
+                        if (p4Logged.incrementAndGet() <= 12) {
                             XposedBridge.log("$TAG r7.gdk.P4() targetSpan=$span")
                         }
                     }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (p4Logged.get() <= 12) {
+                            val err = param.throwable?.let { "${it.javaClass.simpleName}:${it.message}" } ?: "none"
+                            XposedBridge.log("$TAG r7.gdk.P4() -> ${param.result} err=$err")
+                        }
+                    }
                 })
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(r7GdkP4, "d5", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (d5Logged.incrementAndGet() <= 10) {
+                            XposedBridge.log("$TAG r7.gdk.d5() span=${param.args.getOrNull(0)}")
+                        }
+                    }
+                })
+            }
+            val baseCellCls = XposedHelpers.findClassIfExists(
+                "com.bbk.launcher2.launcherCommon.ui.BaseCellLayout", cl
+            )
+            if (baseCellCls != null) {
+                runCatching {
+                    XposedBridge.hookAllMethods(baseCellCls, "d0", object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (d0Logged.incrementAndGet() <= 10) {
+                                XposedBridge.log("$TAG BaseCellLayout.d0() span=${param.args.getOrNull(0)} flag=${param.args.getOrNull(1)}")
+                            }
+                        }
+                    })
+                }
             }
         }
 
