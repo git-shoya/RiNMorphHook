@@ -42,7 +42,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.6 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.7 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -287,8 +287,41 @@ class MorphIconHook : IXposedHookLoadPackage {
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphResizeView", cl
         )
         if (resizeViewClass != null) {
-            for (mName in listOf("gdj", "gdi", "gdb")) {
+            // Do NOT scope gdj() so u7.gdq.gdi() keeps Global ROM's active layout ID
+            for (mName in listOf("gdi", "gdb")) {
                 runCatching { XposedBridge.hookAllMethods(resizeViewClass, mName, scopeHook) }
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(resizeViewClass, "gdj", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        XposedBridge.log("$TAG MorphResizeView.gdj() opened")
+                    }
+                })
+            }
+        }
+
+        // Guard a3.gdh.x() against null CellAdapter$gdg entries
+        val cellAdapterClass = XposedHelpers.findClassIfExists("a3.gdh", cl)
+        val cellPairClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.launcherCommon.ui.layout.CellAdapter\$gdh", cl
+        )
+        if (cellAdapterClass != null && cellPairClass != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(cellAdapterClass, "x", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable is NullPointerException) {
+                            val fallbackSize = runCatching {
+                                val u7Gdd = XposedHelpers.findClass("u7.gdd", cl)
+                                val env = XposedHelpers.callStaticMethod(u7Gdd, "gdq")
+                                XposedHelpers.callMethod(env, "c1") as Int
+                            }.getOrDefault(144)
+                            param.throwable = null
+                            param.result = XposedHelpers.newInstance(
+                                cellPairClass, fallbackSize, fallbackSize
+                            )
+                        }
+                    }
+                })
             }
         }
 
