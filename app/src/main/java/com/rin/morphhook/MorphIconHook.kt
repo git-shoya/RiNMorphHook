@@ -7,6 +7,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -555,11 +556,11 @@ class MorphIconHook : IXposedHookLoadPackage {
         }
 
         // Hook pb.c0.M5() to trace and apply folder span/LayoutParams updates
-        val folderPresenterClass = XposedHelpers.findClassIfExists("pb.c0", cl)
-        if (folderPresenterClass != null) {
+        val folderM5Class = XposedHelpers.findClassIfExists("pb.c0", cl)
+        if (folderM5Class != null) {
             val m5Logged = AtomicInteger(0)
             runCatching {
-                XposedBridge.hookAllMethods(folderPresenterClass, "M5", object : XC_MethodHook() {
+                XposedBridge.hookAllMethods(folderM5Class, "M5", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val span = param.args.getOrNull(0)
                         val folderView = param.args.getOrNull(1) as? View
@@ -587,7 +588,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 for (f in listOf("cellVSpan", "spanY")) runCatching { XposedHelpers.setIntField(lp, f, sy) }
                                 folderView.layoutParams = lp
                             }
-                            val parent = folderView.parent as? ViewGroup
+                            val parent = folderView.parent as? android.view.ViewGroup
                             if (parent != null) {
                                 runCatching { XposedHelpers.callMethod(parent, "onItemLayoutParamsChanged", folderView) }
                                 parent.requestLayout()
