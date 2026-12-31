@@ -617,7 +617,6 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val afterSx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
                         val afterSy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
                         val curRes = param.result as? Int ?: -1
-                        // If f5() failed OR returned >=0 without actually changing span dimensions, cycle manually
                         if (curRes >= 0 && (afterSx != before[0] || afterSy != before[1])) return
 
                         val cellLayout = runCatching { XposedHelpers.callMethod(self, "k5") }.getOrNull() ?: return
@@ -665,7 +664,6 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        // Snapshot targetSpan inside r7.gdk$gdd and r7.gdk$gdb constructors so it cannot mutate back to 1x1 during animation
         val listenerSpanSnapshot = Collections.synchronizedMap(WeakHashMap<Any, IntArray>())
         for ((clsName, iconField, spanField) in listOf(
             Triple("r7.gdk\$gdd", "gdd", "gdb"),
