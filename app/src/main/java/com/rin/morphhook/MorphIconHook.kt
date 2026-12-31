@@ -42,7 +42,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.5 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.6 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -61,8 +61,8 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (factoryClass != null) {
             XposedBridge.hookAllMethods(factoryClass, "gdd", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    val isFolderPreview = (param.args.getOrNull(1) as? Boolean) ?: false
-                    if (!isFolderPreview) {
+                    val originFolderIcon = param.args.getOrNull(2)
+                    if (originFolderIcon == null) {
                         inIconFactory.set(true)
                     }
                 }
