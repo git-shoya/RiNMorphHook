@@ -74,7 +74,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (lpparam.packageName !in TARGET_PKGS) return
         val cl = lpparam.classLoader
 
-        XposedBridge.log("$TAG Loaded v8.2 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.3 into ${lpparam.packageName}")
         hookVgcAndIconFactory(cl)
         hookOverseasAndW8(cl)
         hookDragAndEnvGates(cl)
@@ -90,7 +90,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                     VGC_GATE_METHOD,
                     object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            if ((iconFactoryScopeDepth.get() ?: 0) > 0 || (vbGdhScopeDepth.get() ?: 0) > 0) {
+                            if ((iconFactoryScopeDepth.get() ?: 0) > 0) {
                                 param.result = true
                                 if (vgcLogged.compareAndSet(false, true)) {
                                     XposedBridge.log("$TAG Bypassed VgcBroadcastReceiver.gdf() in vb.gdh/gdf -> true")
@@ -102,25 +102,6 @@ class MorphIconHook : IXposedHookLoadPackage {
             }.onFailure { XposedBridge.log("$TAG Failed to hook VgcBroadcastReceiver.gdf(): $it") }
         } else {
             XposedBridge.log("$TAG VgcBroadcastReceiver class not found")
-        }
-
-        val vbGdhClass = XposedHelpers.findClassIfExists("vb.gdh", cl)
-        if (vbGdhClass != null) {
-            val vbGdhHook = object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    vbGdhScopeDepth.set((vbGdhScopeDepth.get() ?: 0) + 1)
-                }
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val next = (vbGdhScopeDepth.get() ?: 0) - 1
-                    vbGdhScopeDepth.set(if (next > 0) next else 0)
-                }
-            }
-            vbGdhClass.declaredMethods.forEach { m ->
-                val mod = m.modifiers
-                if (!java.lang.reflect.Modifier.isAbstract(mod) && !java.lang.reflect.Modifier.isNative(mod)) {
-                    runCatching { XposedBridge.hookMethod(m, vbGdhHook) }
-                }
-            }
         }
 
         val factoryClass = XposedHelpers.findClassIfExists(ICON_FACTORY_CLASS, cl)
