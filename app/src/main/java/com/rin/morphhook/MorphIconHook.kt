@@ -44,7 +44,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.9 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.10 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -292,7 +292,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             "com.bbk.launcher2.exploredesktop.ui.ExploreCellLayout", cl
         )
         if (baseCellLayoutClass != null) {
-            val cellLayoutALogged = AtomicBoolean(false)
+            val cellLayoutALogged = AtomicInteger(0)
             XposedBridge.hookAllMethods(baseCellLayoutClass, "a", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val cellLayout = param.thisObject ?: return
@@ -303,31 +303,73 @@ class MorphIconHook : IXposedHookLoadPackage {
                     val targetSpan = param.args.getOrNull(1) ?: return
                     val currentSpan = runCatching {
                         XposedHelpers.callMethod(itemView, "getCellAndSpan")
-                    }.getOrNull() ?: return
+                    }.getOrNull()
                     val presenter = runCatching {
                         XposedHelpers.callMethod(cellLayout, "getPresenter")
-                    }.getOrNull() ?: return
-                    val gridOccupancy = runCatching {
-                        XposedHelpers.callMethod(presenter, "getGridOccupancy")
-                    }.getOrNull() ?: return
+                    }.getOrNull()
+                    val gridOccupancy = if (presenter != null) {
+                        runCatching { XposedHelpers.callMethod(presenter, "getGridOccupancy") }.getOrNull()
+                    } else null
 
-                    runCatching {
-                        XposedHelpers.callMethod(gridOccupancy, "gdu", currentSpan, false)
+                    if (gridOccupancy != null && currentSpan != null) {
+                        runCatching { XposedHelpers.callMethod(gridOccupancy, "gdu", currentSpan, false) }
                     }
-                    val canFit = runCatching {
-                        (XposedHelpers.callMethod(presenter, "B1", targetSpan) as? Boolean) ?: false
-                    }.getOrDefault(false)
-                    if (!canFit) {
-                        runCatching {
-                            XposedHelpers.callMethod(gridOccupancy, "gdu", currentSpan, true)
+
+                    var canFit = false
+                    var usedFallback = false
+                    if (presenter != null) {
+                        val b1Res = runCatching {
+                            XposedHelpers.callMethod(presenter, "B1", targetSpan) as? Boolean
                         }
+                        if (b1Res.isSuccess && b1Res.getOrNull() != null) {
+                            canFit = b1Res.getOrNull() == true
+                        } else {
+                            usedFallback = true
+                        }
+                    } else {
+                        usedFallback = true
                     }
+
+                    if (usedFallback) {
+                        val cx = runCatching { XposedHelpers.getIntField(targetSpan, "gda") }.getOrDefault(0)
+                        val cy = runCatching { XposedHelpers.getIntField(targetSpan, "gdb") }.getOrDefault(0)
+                        val sx = runCatching { XposedHelpers.getIntField(targetSpan, "gdc") }.getOrDefault(1)
+                        val sy = runCatching { XposedHelpers.getIntField(targetSpan, "gdd") }.getOrDefault(1)
+                        val maxX = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountX") as? Int }.getOrNull() ?: 5
+                        val maxY = runCatching { XposedHelpers.callMethod(cellLayout, "getCellCountY") as? Int }.getOrNull() ?: 7
+                        canFit = (cx >= 0 && cy >= 0 && sx >= 1 && sy >= 1 && (cx + sx) <= maxX && (cy + sy) <= maxY)
+                    }
+
+                    if (!canFit && gridOccupancy != null && currentSpan != null) {
+                        runCatching { XposedHelpers.callMethod(gridOccupancy, "gdu", currentSpan, true) }
+                    }
+
                     param.result = canFit
-                    if (cellLayoutALogged.compareAndSet(false, true)) {
-                        XposedBridge.log("$TAG BaseCellLayout.a() validated target span -> $canFit")
+                    val n = cellLayoutALogged.incrementAndGet()
+                    if (n <= 8) {
+                        XposedBridge.log("$TAG BaseCellLayout.a() -> $canFit (fallback=$usedFallback)")
                     }
                 }
             })
+        }
+
+        // Allow J5() round-space check on desktop grid items when tapping handle
+        val r7Gdk = XposedHelpers.findClassIfExists("r7.gdk", cl)
+        if (r7Gdk != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(r7Gdk, "J5", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.result == false) {
+                            val self = param.thisObject ?: return
+                            val info = runCatching { XposedHelpers.callMethod(self, "D5") }.getOrNull() ?: return
+                            val container = runCatching { XposedHelpers.callMethod(info, "getContainer") as? Long }.getOrNull() ?: return
+                            if (container == -100L || container == -101L) {
+                                param.result = true
+                            }
+                        }
+                    }
+                })
+            }
         }
 
         // Allow 1x2 and 2x1 folder resize snap candidates in q1.gda.gdg()
