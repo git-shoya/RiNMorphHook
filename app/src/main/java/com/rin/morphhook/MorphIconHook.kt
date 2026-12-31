@@ -83,7 +83,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         val vgcClass = XposedHelpers.findClassIfExists(VGC_RECEIVER_CLASS, cl)
         if (vgcClass != null) {
             runCatching {
-                XposedHelpers.hookAllMethods(
+                XposedBridge.hookAllMethods(
                     vgcClass,
                     VGC_GATE_METHOD,
                     object : XC_MethodHook() {
@@ -103,7 +103,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         val factoryClass = XposedHelpers.findClassIfExists(ICON_FACTORY_CLASS, cl)
         if (factoryClass != null) {
             runCatching {
-                XposedHelpers.hookAllMethods(
+                XposedBridge.hookAllMethods(
                     factoryClass,
                     ICON_CREATE_METHOD,
                     object : XC_MethodHook() {
@@ -141,7 +141,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         val morphClass = XposedHelpers.findClassIfExists(MORPH_ICON_CLASS, cl)
         if (morphClass != null) {
             runCatching {
-                XposedHelpers.hookAllMethods(
+                XposedBridge.hookAllMethods(
                     morphClass,
                     ICON_SHOW_MORPH_BTN_METHOD,
                     object : XC_MethodHook() {
@@ -185,7 +185,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
 
             runCatching {
-                XposedHelpers.hookAllMethods(
+                XposedBridge.hookAllMethods(
                     dragClass,
                     DRAG_SHOW_MORPH_BTN_METHOD,
                     object : XC_MethodHook() {
@@ -251,7 +251,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         val presenterClass = XposedHelpers.findClassIfExists(PRESENTER_CLASS, cl) ?: return
 
         runCatching {
-            XposedHelpers.hookAllMethods(
+            XposedBridge.hookAllMethods(
                 presenterClass,
                 IS_SUPPORT_MORPH_METHOD,
                 object : XC_MethodHook() {
