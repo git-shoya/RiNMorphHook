@@ -1,10 +1,12 @@
 package com.rin.morphhook
 
+import android.view.View
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MorphIconHook : IXposedHookLoadPackage {
@@ -12,6 +14,11 @@ class MorphIconHook : IXposedHookLoadPackage {
     companion object {
         private val TARGET_PKGS = setOf("com.android.launcher3", "com.bbk.launcher2")
         private const val TAG = "[RiN-MorphHook]"
+
+        private const val VGC_RECEIVER_CLASS = "com.bbk.launcher2.cbs.VgcBroadcastReceiver"
+        private const val VGC_GATE_METHOD = "gdf"
+        private const val ICON_FACTORY_CLASS = "vb.gdf"
+        private const val ICON_CREATE_METHOD = "gdd"
 
         private const val REGION_CLASS = "gm.gda"
         private const val OVERSEAS_METHOD = "x"
@@ -28,20 +35,20 @@ class MorphIconHook : IXposedHookLoadPackage {
         private const val FOLDER_PRESENTER_CLASS = "pb.c0"
         private const val IS_SUPPORT_MORPH_METHOD = "K5"
         private const val GET_MORPH_INFO_METHOD = "D5"
-        private const val SHOW_BTN_IF_NEEDED_METHOD = "O5"
 
         private const val MORPH_ICON_CLASS = "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon"
         private const val ICON_SHOW_MORPH_BTN_METHOD = "W8"
 
-        private const val EXTRA_ENTERED = "rin_v7_entered"
+        private const val EXTRA_ENTERED = "rin_v8_entered"
 
         private val inW8FirstCheck = ThreadLocal.withInitial { false }
         private val appIconScopeDepth = ThreadLocal.withInitial { 0 }
+        private val vgcLogged = AtomicBoolean(false)
+        private val factoryLogCount = AtomicInteger(0)
         private val logBudget = AtomicInteger(0)
-        private val ctorLogged = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private fun logLimited(msg: String) {
-            if (logBudget.incrementAndGet() <= 25) {
+            if (logBudget.incrementAndGet() <= 30) {
                 XposedBridge.log("$TAG $msg")
             }
         }
@@ -65,10 +72,51 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (lpparam.packageName !in TARGET_PKGS) return
         val cl = lpparam.classLoader
 
-        XposedBridge.log("$TAG Loaded v7.2 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8 into ${lpparam.packageName}")
+        hookVgcAndIconFactory(cl)
         hookOverseasAndW8(cl)
         hookDragAndEnvGates(cl)
         hookPresenterMorph(cl)
+    }
+
+    private fun hookVgcAndIconFactory(cl: ClassLoader) {
+        val vgcClass = XposedHelpers.findClassIfExists(VGC_RECEIVER_CLASS, cl)
+        if (vgcClass != null) {
+            runCatching {
+                XposedHelpers.hookAllMethods(
+                    vgcClass,
+                    VGC_GATE_METHOD,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            param.result = true
+                            if (vgcLogged.compareAndSet(false, true)) {
+                                XposedBridge.log("$TAG Bypassed VgcBroadcastReceiver.gdf() -> true")
+                            }
+                        }
+                    }
+                )
+            }.onFailure { XposedBridge.log("$TAG Failed to hook VgcBroadcastReceiver.gdf(): $it") }
+        } else {
+            XposedBridge.log("$TAG VgcBroadcastReceiver class not found")
+        }
+
+        val factoryClass = XposedHelpers.findClassIfExists(ICON_FACTORY_CLASS, cl)
+        if (factoryClass != null) {
+            runCatching {
+                XposedHelpers.hookAllMethods(
+                    factoryClass,
+                    ICON_CREATE_METHOD,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val view = param.result ?: return
+                            if (factoryLogCount.incrementAndGet() <= 5) {
+                                XposedBridge.log("$TAG vb.gdf.gdd -> ${view.javaClass.name}")
+                            }
+                        }
+                    }
+                )
+            }.onFailure { XposedBridge.log("$TAG Failed to hook vb.gdf.gdd: $it") }
+        }
     }
 
     private fun hookOverseasAndW8(cl: ClassLoader) {
@@ -93,7 +141,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         val morphClass = XposedHelpers.findClassIfExists(MORPH_ICON_CLASS, cl)
         if (morphClass != null) {
             runCatching {
-                XposedBridge.hookAllMethods(
+                XposedHelpers.hookAllMethods(
                     morphClass,
                     ICON_SHOW_MORPH_BTN_METHOD,
                     object : XC_MethodHook() {
@@ -133,16 +181,11 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
 
             dragClass.declaredConstructors.forEach { ctor ->
-                runCatching {
-                    val unhooks = XposedBridge.hookMethod(ctor, dragScopeHook)
-                    if (ctorLogged.compareAndSet(false, true)) {
-                        XposedBridge.log("$TAG v7.2 hooked gdj ctor -> $unhooks")
-                    }
-                }
+                runCatching { XposedBridge.hookMethod(ctor, dragScopeHook) }
             }
 
             runCatching {
-                XposedBridge.hookAllMethods(
+                XposedHelpers.hookAllMethods(
                     dragClass,
                     DRAG_SHOW_MORPH_BTN_METHOD,
                     object : XC_MethodHook() {
@@ -156,24 +199,19 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 XposedHelpers.getObjectField(param.thisObject, "mMorphBtnIcon")
                             }.getOrNull()
                             val iconArg = param.args?.getOrNull(1)
-                            val info = if (btn is android.view.View) {
+                            val info = if (btn is View) {
                                 val vis = btn.visibility
                                 val alpha = btn.alpha
-                                val w = btn.width
-                                val h = btn.height
-                                val lp = btn.layoutParams
-                                val parentName = (btn.parent as? android.view.View)?.javaClass?.simpleName
-                                    ?: btn.parent?.javaClass?.simpleName
-                                if (vis != android.view.View.VISIBLE || alpha == 0f) {
+                                if (vis != View.VISIBLE || alpha == 0f) {
                                     runCatching {
-                                        btn.visibility = android.view.View.VISIBLE
+                                        btn.visibility = View.VISIBLE
                                         btn.alpha = 1f
                                         btn.bringToFront()
                                         btn.requestLayout()
                                         btn.invalidate()
                                     }
                                 }
-                                "${btn.javaClass.simpleName}(vis=$vis,a=$alpha,${w}x${h},lp=${lp?.width}x${lp?.height},parent=$parentName)"
+                                "${btn.javaClass.simpleName}(vis=$vis,a=$alpha,${btn.width}x${btn.height})"
                             } else {
                                 btn?.javaClass?.name ?: "null"
                             }
@@ -189,7 +227,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (isInScope()) {
                     param.result = false
-                    logLimited("Bypassed h0() -> false (depth=${appIconScopeDepth.get()})")
+                    logLimited("Bypassed h0() -> false")
                 }
             }
         }
@@ -205,9 +243,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         listOf(ENV_MANAGER_MAIN_CLASS, ENV_MANAGER_SUB_CLASS).forEach { clsName ->
             val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@forEach
             runCatching { XposedBridge.hookAllMethods(cls, ENV_GATE_METHOD, h0Hook) }
-                .onFailure { logLimited("Failed to hook $clsName.h0(): $it") }
             runCatching { XposedBridge.hookAllMethods(cls, ENV_ITEM_BLOCK_METHOD, zaHook) }
-                .onFailure { logLimited("Failed to hook $clsName.Za(): $it") }
         }
     }
 
@@ -215,23 +251,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         val presenterClass = XposedHelpers.findClassIfExists(PRESENTER_CLASS, cl) ?: return
 
         runCatching {
-            XposedBridge.hookAllMethods(
-                presenterClass,
-                SHOW_BTN_IF_NEEDED_METHOD,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.thisObject?.javaClass?.name == FOLDER_PRESENTER_CLASS) return
-                        val eField = runCatching {
-                            XposedHelpers.getBooleanField(param.thisObject, "e")
-                        }.getOrNull()
-                        logLimited("r7.gdk.O5() on ${param.thisObject?.javaClass?.name} | e=$eField")
-                    }
-                }
-            )
-        }.onFailure { logLimited("Failed to hook r7.gdk.O5(): $it") }
-
-        runCatching {
-            XposedBridge.hookAllMethods(
+            XposedHelpers.hookAllMethods(
                 presenterClass,
                 IS_SUPPORT_MORPH_METHOD,
                 object : XC_MethodHook() {
@@ -249,6 +269,6 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 }
             )
-        }.onFailure { logLimited("Failed to hook r7.gdk.K5(): $it") }
+        }
     }
 }
