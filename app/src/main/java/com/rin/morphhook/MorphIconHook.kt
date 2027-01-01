@@ -131,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.46 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.47 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -282,7 +282,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                 val origGdc = XposedHelpers.getIntField(orig, "gdc")
                 val rotMode = if (origGdc == oldW) 0 else 1
 
-                val cacheKey = "${System.identityHashCode(orig)}_v844_$rotMode"
+                val cacheKey = "${System.identityHashCode(orig)}_v847_$rotMode"
                 scaledFolderParamsCache[cacheKey]?.let { return it }
 
                 val cols = XposedHelpers.getIntField(orig, "gde")
@@ -292,14 +292,13 @@ class MorphIconHook : IXposedHookLoadPackage {
                 val smallPadX = XposedHelpers.getIntField(orig, "gdx")
                 val smallPadY = XposedHelpers.getIntField(orig, "gdy")
                 val dFlag = XposedHelpers.getBooleanField(orig, "d")
-                val oldE = XposedHelpers.getFloatField(orig, "e")
                 val oldGapX = XposedHelpers.getIntField(orig, "gdn")
 
-                val isLarge = morphState >= 4
-                val newPadX = if (isLarge) (oldPadX * 0.65f).toInt().coerceIn(14, 26) else (oldPadX * 0.78f).toInt().coerceAtLeast(8)
-                val newPadY = if (isLarge) (oldPadY * 0.65f).toInt().coerceIn(14, 26) else (oldPadY * 0.78f).toInt().coerceAtLeast(8)
-                val newGapX = if (isLarge) (oldGapX * 0.65f).toInt().coerceIn(10, 18) else (oldGapX * 0.78f).toInt().coerceAtLeast(6)
-                val newE = if (isLarge) maxOf(oldE, 0.96f).coerceAtMost(0.98f) else maxOf(oldE, 0.92f).coerceAtMost(0.96f)
+                val is3x3 = cols == 3 && rows == 3
+                val newPadX = if (is3x3) 16 else if (morphState >= 4) (oldPadX * 0.65f).toInt().coerceIn(14, 24) else (oldPadX * 0.78f).toInt().coerceAtLeast(8)
+                val newPadY = if (is3x3) 22 else if (morphState >= 4) (oldPadY * 0.65f).toInt().coerceIn(14, 26) else (oldPadY * 0.78f).toInt().coerceAtLeast(8)
+                val newGapX = if (is3x3) 10 else if (morphState >= 4) (oldGapX * 0.65f).toInt().coerceIn(8, 16) else (oldGapX * 0.78f).toInt().coerceAtLeast(6)
+                val newE = 0.94f
 
                 val rebuilt = runCatching {
                     val inst = XposedHelpers.newInstance(
@@ -312,7 +311,14 @@ class MorphIconHook : IXposedHookLoadPackage {
                     XposedHelpers.callMethod(inst, "gdn", rotMode)
                     val gdt = XposedHelpers.getIntField(inst, "gdt")
                     val gdu = XposedHelpers.getIntField(inst, "gdu")
-                    if (gdt < 48 || gdu < 48) orig else inst
+                    if (gdt < 48 || gdu < 48) {
+                        orig
+                    } else {
+                        if (folderGridLogged.incrementAndGet() <= 8) {
+                            XposedBridge.log("$TAG Folder q7.gda v8.47 state=$morphState (${cols}x${rows}) box=${oldW}x${oldH} cell=${gdt}x${gdu}")
+                        }
+                        inst
+                    }
                 }.getOrNull() ?: return orig
 
                 scaledFolderParamsCache[cacheKey] = rebuilt
@@ -334,6 +340,77 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val orig = param.result ?: return
                         val state = param.args.getOrNull(2) as? Int ?: return
                         param.result = scaleFolderParams(orig, state)
+                    }
+                })
+            }
+        }
+
+
+        // v8.47: Trim SquareIcon.d9() transparent padding on closed-folder preview icons
+        runCatching {
+            val squareIconCls = XposedHelpers.findClassIfExists(
+                "com.bbk.launcher2.exploredesktop.ui.icon.SquareIcon", cl
+            )
+            val trimLogged = AtomicInteger(0)
+            if (squareIconCls != null) {
+                XposedBridge.hookAllMethods(squareIconCls, "e9", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject ?: return
+                        if (!self.javaClass.name.contains("OriginFolderClickIcon")) return
+                        val bmp = param.result as? android.graphics.Bitmap ?: return
+                        if (bmp.isRecycled || bmp.width <= 16 || bmp.height <= 16) return
+
+                        val w = bmp.width
+                        val h = bmp.height
+                        val pixels = IntArray(w * h)
+                        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+                        var minX = w
+                        var minY = h
+                        var maxX = -1
+                        var maxY = -1
+                        for (y in 0 until h) {
+                            val rowOff = y * w
+                            for (x in 0 until w) {
+                                if ((pixels[rowOff + x] ushr 24) > 12) {
+                                    if (x < minX) minX = x
+                                    if (x > maxX) maxX = x
+                                    if (y < minY) minY = y
+                                    if (y > maxY) maxY = y
+                                }
+                            }
+                        }
+                        if (maxX <= minX || maxY <= minY) return
+
+                        val cw = maxX - minX + 1
+                        val ch = maxY - minY + 1
+                        val fillRatio = 0.94f
+                        val targetMax = w * fillRatio
+                        if (maxOf(cw, ch) >= targetMax * 0.97f) return
+
+                        val scale = targetMax / maxOf(cw, ch).toFloat()
+                        val dstW = cw * scale
+                        val dstH = ch * scale
+                        val left = (w - dstW) / 2f
+                        val top = (h - dstH) / 2f
+
+                        val out = android.graphics.Bitmap.createBitmap(
+                            w, h, android.graphics.Bitmap.Config.ARGB_8888
+                        )
+                        val canvas = android.graphics.Canvas(out)
+                        val paint = android.graphics.Paint(
+                            android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+                        )
+                        canvas.drawBitmap(
+                            bmp,
+                            android.graphics.Rect(minX, minY, maxX + 1, maxY + 1),
+                            android.graphics.RectF(left, top, left + dstW, top + dstH),
+                            paint
+                        )
+                        param.result = out
+                        if (trimLogged.incrementAndGet() <= 8) {
+                            XposedBridge.log("$TAG Folder icon trim v8.47: canvas=${w}x${h} content=${cw}x${ch} -> ${dstW.toInt()}x${dstH.toInt()}")
+                        }
                     }
                 })
             }
@@ -1647,42 +1724,5 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
     
-        // v8.46: Boost closed-folder preview icons without altering outer folder box
-        runCatching {
-            val cl = lpparam.classLoader
-            val q7Cls = XposedHelpers.findClassIfExists("q7.gda", cl)
-            val e7Cls = XposedHelpers.findClassIfExists("e7.gdb", cl)
-            val boostPreview: (Any?) -> Unit = { obj ->
-                if (obj != null) {
-                    runCatching {
-                        for (field in listOf("gdt", "gdu", "gdz", "a")) {
-                            val v = runCatching { XposedHelpers.getIntField(obj, field) }.getOrDefault(0)
-                            if (v > 0) XposedHelpers.setIntField(obj, field, Math.round(v * 1.20f))
-                        }
-                        for (pad in listOf("gdx", "gdy", "gdp", "gdq")) {
-                            val v = runCatching { XposedHelpers.getIntField(obj, pad) }.getOrDefault(0)
-                            if (v > 0) XposedHelpers.setIntField(obj, pad, (v * 0.75f).toInt().coerceAtLeast(2))
-                        }
-                    }
-                }
-            }
-            if (e7Cls != null) {
-                for (m in listOf("p", "o")) {
-                    XposedBridge.hookAllMethods(e7Cls, m, object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            boostPreview(param.result)
-                        }
-                    })
-                }
-            }
-            if (q7Cls != null) {
-                XposedBridge.hookAllMethods(q7Cls, "gde", object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        boostPreview(param.thisObject)
-                    }
-                })
-            }
-        }
-
     }
 }
