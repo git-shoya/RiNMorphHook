@@ -70,6 +70,99 @@ class MorphIconHook : IXposedHookLoadPackage {
         private fun currentOneCellMaxPx(): Int {
             return (currentTargetIconPx(181) * 1.12f).toInt().coerceAtLeast(220)
         }
+    }
+
+    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (lpparam.packageName != "com.android.launcher3" &&
+            lpparam.packageName != "com.bbk.launcher2"
+        ) return
+
+        val cl = lpparam.classLoader
+        XposedBridge.log("$TAG Loaded v8.45 into ${lpparam.packageName}")
+
+        // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
+        val envMainCls = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.environment.LauncherEnvironmentManagerMain", cl
+        )
+        val a3GdhCls = XposedHelpers.findClassIfExists("a3.gdh", cl)
+        val vbGdhCls = XposedHelpers.findClassIfExists("vb.gdh", cl)
+        val j3Logged = AtomicBoolean(false)
+
+        if (envMainCls != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(envMainCls, "j3", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result as? Int ?: return
+                        if (orig <= 0) return
+val scale = getIconScale()
+                        if (Math.abs(scale - 1.0f) < 0.005f) {
+                            lastScaledIconPx = orig
+                            effectiveIconScale = 1.0f
+                            return
+                        }
+                        baseOrigIconPx = orig
+                        val cellW = runCatching { XposedHelpers.getIntField(param.thisObject, "t") }.getOrDefault(0)
+                        var scaled = Math.round(orig * scale)
+                        if (cellW > 120) {
+                            scaled = scaled.coerceAtMost((cellW * 0.90f).toInt())
+                        } else {
+                            val screenW = runCatching { android.content.res.Resources.getSystem().displayMetrics.widthPixels }.getOrDefault(1080)
+                            scaled = scaled.coerceAtMost((screenW / 4f * 0.84f).toInt())
+                        }
+                        scaled = scaled.coerceIn(96, 244)
+                        lastScaledIconPx = scaled
+                        effectiveIconScale = scaled.toFloat() / orig.toFloat()
+                        param.result = scaled
+                        if (j3Logged.compareAndSet(false, true)) {
+                            XposedBridge.log("$TAG Global icon scale active: orig=${orig}px -> ${scaled}px (req=$scale eff=${"%.3f".format(effectiveIconScale)} cellW=$cellW)")
+                        }
+                    }
+                })
+            }
+        }
+        for (clsName in listOf(
+            "com.bbk.launcher2.ui.allapps.AllAppsGridAdapter",
+            "com.bbk.launcher2.ui.icon.AllAppIcon"
+        )) {
+            val c = XposedHelpers.findClassIfExists(clsName, cl) ?: continue
+            for (mName in listOf("onBindViewHolder", "onCreateViewHolder", "o3", "A6", "onMeasure")) {
+                runCatching { XposedBridge.hookAllMethods(c, mName, allAppsScopeHook) }
+            }
+        }
+
+                if (a3GdhCls != null) {
+            val layoutScaleHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    inLayoutSizeHook.set((inLayoutSizeHook.get() ?: 0) + 1)
+                }
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val depth = ((inLayoutSizeHook.get() ?: 1) - 1).coerceAtLeast(0)
+                    inLayoutSizeHook.set(depth)
+                    if (depth > 0) return
+                    val orig = param.result as? Int ?: return
+                    if (orig <= 0) return
+                    val eff = effectiveIconScale
+                    if (Math.abs(eff - 1.0f) < 0.005f) return
+                    param.result = Math.round(orig * eff).coerceIn(96, 244)
+                }
+            }
+            runCatching { XposedBridge.hookAllMethods(a3GdhCls, "gdc", layoutScaleHook) }
+            runCatching { XposedBridge.hookAllMethods(a3GdhCls, "gdl", layoutScaleHook) }
+        }
+
+        if (vbGdhCls != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(vbGdhCls, "gdb", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result as? Int ?: return
+                        if (orig <= 0) return
+                        val eff = effectiveIconScale
+                        if (Math.abs(eff - 1.0f) < 0.005f) return
+                        param.result = Math.round(orig * eff).coerceIn(96, 244)
+                    }
+                })
+            }
+        }
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
