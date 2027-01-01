@@ -131,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.47 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.48 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -282,7 +282,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                 val origGdc = XposedHelpers.getIntField(orig, "gdc")
                 val rotMode = if (origGdc == oldW) 0 else 1
 
-                val cacheKey = "${System.identityHashCode(orig)}_v847_$rotMode"
+                val cacheKey = "${System.identityHashCode(orig)}_v848_$rotMode"
                 scaledFolderParamsCache[cacheKey]?.let { return it }
 
                 val cols = XposedHelpers.getIntField(orig, "gde")
@@ -294,7 +294,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                 val dFlag = XposedHelpers.getBooleanField(orig, "d")
                 val oldGapX = XposedHelpers.getIntField(orig, "gdn")
 
-                val is3x3 = cols == 3 && rows == 3
+                val is3x3 = morphState == 6 && cols == 3 && rows == 3
                 val newPadX = if (is3x3) 16 else if (morphState >= 4) (oldPadX * 0.65f).toInt().coerceIn(14, 24) else (oldPadX * 0.78f).toInt().coerceAtLeast(8)
                 val newPadY = if (is3x3) 22 else if (morphState >= 4) (oldPadY * 0.65f).toInt().coerceIn(14, 26) else (oldPadY * 0.78f).toInt().coerceAtLeast(8)
                 val newGapX = if (is3x3) 10 else if (morphState >= 4) (oldGapX * 0.65f).toInt().coerceIn(8, 16) else (oldGapX * 0.78f).toInt().coerceAtLeast(6)
@@ -1491,6 +1491,75 @@ class MorphIconHook : IXposedHookLoadPackage {
         if (folderMorphAnimClass != null) {
             runCatching { XposedBridge.hookAllConstructors(folderMorphAnimClass, folderAnimScopeHook) }
             runCatching { XposedBridge.hookAllMethods(folderMorphAnimClass, "gdh", folderAnimScopeHook) }
+            // v8.48: Pause morphScopeDepth inside e7.gdb.p/o and nb.gdk.gdh so gm.gda.x() stays true and Global r(...) keys hit
+            val savedDepthE7 = ThreadLocal<Int>()
+            val savedDepthGdh = ThreadLocal<Int>()
+            val gdhLogged = AtomicInteger(0)
+            if (e7GdbCls != null) {
+                val e7PauseHook = object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val prev = morphScopeDepth.get() ?: 0
+                        savedDepthE7.set(prev)
+                        if (prev > 0) morphScopeDepth.set(0)
+                    }
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val prev = savedDepthE7.get() ?: 0
+                        if (prev > 0) morphScopeDepth.set(prev)
+                        savedDepthE7.set(0)
+                    }
+                }
+                runCatching { XposedBridge.hookAllMethods(e7GdbCls, "p", e7PauseHook) }
+                runCatching { XposedBridge.hookAllMethods(e7GdbCls, "o", e7PauseHook) }
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(folderMorphAnimClass, "gdh", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val prev = morphScopeDepth.get() ?: 0
+                        savedDepthGdh.set(prev)
+                        if (prev > 0) morphScopeDepth.set(0)
+                    }
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val prev = savedDepthGdh.get() ?: 0
+                        if (prev > 0) morphScopeDepth.set(prev)
+                        savedDepthGdh.set(0)
+
+                        val self = param.thisObject ?: return
+                        val arg0 = param.args.getOrNull(0) as? Int
+                        val arg1 = param.args.getOrNull(1) as? Int
+                        var gdkObj = runCatching { XposedHelpers.getObjectField(self, "gdk") }.getOrNull()
+                        var gdlObj = runCatching { XposedHelpers.getObjectField(self, "gdl") }.getOrNull()
+                        if ((gdkObj == null || gdlObj == null) && e7GdbCls != null) {
+                            val gddCls = XposedHelpers.findClassIfExists("u7.gdd", cl)
+                            val gdqCls = XposedHelpers.findClassIfExists("u7.gdq", cl)
+                            val e7Inst = runCatching { XposedHelpers.callStaticMethod(e7GdbCls, "l") }.getOrNull()
+                            val env = if (gddCls != null) runCatching { XposedHelpers.callStaticMethod(gddCls, "gdq") }.getOrNull() else null
+                            val layoutType = if (env != null) runCatching { XposedHelpers.callMethod(env, "k") as? Int }.getOrNull() else null
+                            val iconSize = if (gdqCls != null) runCatching { XposedHelpers.callStaticMethod(gdqCls, "gdi") as? Int }.getOrNull() else null
+                            if (e7Inst != null && layoutType != null && iconSize != null) {
+                                val st0 = arg0 ?: runCatching { XposedHelpers.getIntField(self, "gdf") }.getOrNull()
+                                val st1 = arg1 ?: runCatching { XposedHelpers.getIntField(self, "gde") }.getOrNull()
+                                if (gdkObj == null && st0 != null) {
+                                    val fb = runCatching { XposedHelpers.callMethod(e7Inst, "o", layoutType, iconSize, st0) }.getOrNull()
+                                    if (fb != null) {
+                                        XposedHelpers.setObjectField(self, "gdk", fb)
+                                        gdkObj = fb
+                                    }
+                                }
+                                if (gdlObj == null && st1 != null) {
+                                    val fb = runCatching { XposedHelpers.callMethod(e7Inst, "o", layoutType, iconSize, st1) }.getOrNull()
+                                    if (fb != null) {
+                                        XposedHelpers.setObjectField(self, "gdl", fb)
+                                        gdlObj = fb
+                                    }
+                                }
+                            }
+                        }
+                        if (gdhLogged.incrementAndGet() <= 12) {
+                            XposedBridge.log("$TAG nb.gdk.gdh($arg0,$arg1) gdk=${gdkObj != null} gdl=${gdlObj != null}")
+                        }
+                    }
+                })
+            }
             runCatching {
                 XposedBridge.hookAllMethods(folderMorphAnimClass, "gdd", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
