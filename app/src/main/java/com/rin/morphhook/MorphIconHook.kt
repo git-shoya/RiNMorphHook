@@ -131,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.51 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.52 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -346,12 +346,14 @@ class MorphIconHook : IXposedHookLoadPackage {
         }
 
 
-        // v8.47: Trim SquareIcon.d9() transparent padding on closed-folder preview icons
+        // v8.52: Cached SquareIcon.d9() transparent-border trim for closed-folder preview icons
         runCatching {
             val squareIconCls = XposedHelpers.findClassIfExists(
                 "com.bbk.launcher2.exploredesktop.ui.icon.SquareIcon", cl
             )
-            val trimLogged = AtomicInteger(0)
+            val trimCache = java.util.Collections.synchronizedMap(
+                java.util.WeakHashMap<android.graphics.Bitmap, android.graphics.Bitmap>()
+            )
             if (squareIconCls != null) {
                 XposedBridge.hookAllMethods(squareIconCls, "e9", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
@@ -359,6 +361,13 @@ class MorphIconHook : IXposedHookLoadPackage {
                         if (!self.javaClass.name.contains("OriginFolderClickIcon")) return
                         val bmp = param.result as? android.graphics.Bitmap ?: return
                         if (bmp.isRecycled || bmp.width <= 16 || bmp.height <= 16) return
+
+                        trimCache[bmp]?.let { cached ->
+                            if (!cached.isRecycled) {
+                                param.result = cached
+                                return
+                            }
+                        }
 
                         val w = bmp.width
                         val h = bmp.height
@@ -369,24 +378,33 @@ class MorphIconHook : IXposedHookLoadPackage {
                         var minY = h
                         var maxX = -1
                         var maxY = -1
-                        for (y in 0 until h) {
+                        var y = 0
+                        while (y < h) {
                             val rowOff = y * w
-                            for (x in 0 until w) {
+                            var x = 0
+                            while (x < w) {
                                 if ((pixels[rowOff + x] ushr 24) > 12) {
                                     if (x < minX) minX = x
                                     if (x > maxX) maxX = x
                                     if (y < minY) minY = y
                                     if (y > maxY) maxY = y
                                 }
+                                x += 2
                             }
+                            y += 2
                         }
-                        if (maxX <= minX || maxY <= minY) return
+                        if (maxX <= minX || maxY <= minY) {
+                            trimCache[bmp] = bmp
+                            return
+                        }
 
                         val cw = maxX - minX + 1
                         val ch = maxY - minY + 1
-                        val fillRatio = 0.94f
-                        val targetMax = w * fillRatio
-                        if (maxOf(cw, ch) >= targetMax * 0.97f) return
+                        val targetMax = w * 0.94f
+                        if (maxOf(cw, ch) >= targetMax * 0.97f) {
+                            trimCache[bmp] = bmp
+                            return
+                        }
 
                         val scale = targetMax / maxOf(cw, ch).toFloat()
                         val dstW = cw * scale
@@ -407,10 +425,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                             android.graphics.RectF(left, top, left + dstW, top + dstH),
                             paint
                         )
+                        trimCache[bmp] = out
                         param.result = out
-                        if (trimLogged.incrementAndGet() <= 8) {
-                            XposedBridge.log("$TAG Folder icon trim v8.47: canvas=${w}x${h} content=${cw}x${ch} -> ${dstW.toInt()}x${dstH.toInt()}")
-                        }
                     }
                 })
             }
@@ -1470,7 +1486,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                             }
                         }
 
-                        if (bestSpan != null && bestIou >= 0.55f && (bestIou - secondIou) >= 0.04f) {
+                        if (bestSpan != null && bestIou >= 0.48f && (bestIou - secondIou) >= 0.03f) {
                             param.result = bestSpan
                             if (gdbLogged.incrementAndGet() <= 10) {
                                 XposedBridge.log("$TAG q1.gda.gdb() IoU=${"%.2f".format(bestIou)} (2nd=${"%.2f".format(secondIou)}) -> $bestSpan")
@@ -1669,31 +1685,52 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 })
             }
-            // v8.50: Log nb.gdk.gdd start/end rects & gdc update fractions
+            // v8.52: Smooth 350ms folder morph without Frame-0 stall skip or per-frame logging
             val animDiagCount = AtomicInteger(0)
             runCatching {
                 XposedBridge.hookAllMethods(folderMorphAnimClass, "gdd", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val self = param.thisObject ?: return
-                        if (animDiagCount.incrementAndGet() <= 8) {
-                            val r0 = runCatching { XposedHelpers.callMethod(self, "gdg") }.getOrNull()
-                            val r1 = runCatching { XposedHelpers.callMethod(self, "gde") }.getOrNull()
-                            val va = runCatching { XposedHelpers.getObjectField(self, "gdo") as? android.animation.ValueAnimator }.getOrNull()
-                            if (va != null && va.duration > 260L) { va.duration = 260L }
-                            XposedBridge.log("$TAG nb.gdk.gdd() start=$r0 end=$r1 dur=${va?.duration} running=${va?.isRunning} scope=${morphScopeDepth.get() ?: 0}")
+                        val va = runCatching {
+                            XposedHelpers.getObjectField(self, "gdo") as? android.animation.ValueAnimator
+                        }.getOrNull() ?: return
+
+                        val sysScale = runCatching {
+                            XposedHelpers.callStaticMethod(
+                                android.animation.ValueAnimator::class.java,
+                                "getDurationScale"
+                            ) as? Float
+                        }.getOrNull() ?: 1f
+
+                        val targetDur = if (sysScale in 0.1f..0.95f) {
+                            Math.round(350f / sysScale).toLong().coerceIn(350L, 700L)
+                        } else {
+                            350L
+                        }
+                        va.duration = targetDur
+                        runCatching { va.currentPlayTime = 0L }
+
+                        if (animDiagCount.incrementAndGet() <= 6) {
+                            XposedBridge.log("$TAG nb.gdk.gdd() v8.52 dur=${va.duration} sysScale=$sysScale running=${va.isRunning}")
                         }
                     }
                 })
-                val gdcMidLogged = AtomicInteger(0)
-                XposedBridge.hookAllMethods(folderMorphAnimClass, "gdc", object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val f = param.args.getOrNull(0) as? Float ?: return
-                        if (f > 0.25f && f < 0.75f && gdcMidLogged.incrementAndGet() <= 8) {
-                            val rectF = runCatching { XposedHelpers.getObjectField(param.thisObject, "gdn") }.getOrNull()
-                            XposedBridge.log("$TAG nb.gdk.gdc(f=${"%.2f".format(f)}) rectF=$rectF")
+            }
+            // Mirror pb.c0$gda.gdb() (tap) by setting BlurView morphSpan on drag start (pb.c0$gdd.gdb())
+            val dragStartListenerCls = XposedHelpers.findClassIfExists("pb.c0\$gdd", cl)
+            if (dragStartListenerCls != null) {
+                runCatching {
+                    XposedBridge.hookAllMethods(dragStartListenerCls, "gdb", object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val self = param.thisObject ?: return
+                            val presenter = runCatching { XposedHelpers.getObjectField(self, "gdd") }.getOrNull() ?: return
+                            val folderIcon = runCatching { XposedHelpers.getObjectField(presenter, "s") }.getOrNull() ?: return
+                            val blurView = runCatching { XposedHelpers.callMethod(folderIcon, "getNewBlurView") }.getOrNull() ?: return
+                            val srcSpan = runCatching { XposedHelpers.getObjectField(presenter, "p") }.getOrNull() ?: return
+                            runCatching { XposedHelpers.callMethod(blurView, "setMorphSpan", srcSpan) }
                         }
-                    }
-                })
+                    })
+                }
             }
             runCatching {
                 XposedBridge.hookAllMethods(folderMorphAnimClass, "gdd", object : XC_MethodHook() {
