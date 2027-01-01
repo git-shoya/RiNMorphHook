@@ -78,7 +78,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.45 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.46 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -1471,5 +1471,47 @@ val scale = getIconScale()
                 })
             }
         }
+    
+        // v8.46: Enlarge closed-folder preview icons while keeping open-folder & outer box intact
+        runCatching {
+            val q7Cls = XposedHelpers.findClassIfExists("q7.gda", lpparam.classLoader)
+            val e7Cls = XposedHelpers.findClassIfExists("e7.gdb", lpparam.classLoader)
+            val boostClosedPreview = { paramsObj: Any? ->
+                if (paramsObj != null) {
+                    runCatching {
+                        val scale = 1.24f
+                        for (fName in listOf("gdt", "gdu", "gdz", "a")) {
+                            val cur = runCatching { XposedHelpers.getIntField(paramsObj, fName) }.getOrDefault(0)
+                            if (cur > 0) {
+                                XposedHelpers.setIntField(paramsObj, fName, Math.round(cur * scale))
+                            }
+                        }
+                        for (padName in listOf("gdx", "gdy", "gdp", "gdq")) {
+                            val cur = runCatching { XposedHelpers.getIntField(paramsObj, padName) }.getOrDefault(0)
+                            if (cur > 0) {
+                                XposedHelpers.setIntField(paramsObj, padName, (cur * 0.72f).toInt().coerceAtLeast(2))
+                            }
+                        }
+                    }
+                }
+            }
+            if (e7Cls != null) {
+                for (mName in listOf("p", "o")) {
+                    XposedBridge.hookAllMethods(e7Cls, mName, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            boostClosedPreview(param.result)
+                        }
+                    })
+                }
+            }
+            if (q7Cls != null) {
+                XposedBridge.hookAllMethods(q7Cls, "gde", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        boostClosedPreview(param.thisObject)
+                    }
+                })
+            }
+        }
+
     }
 }
