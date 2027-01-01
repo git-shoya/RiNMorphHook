@@ -131,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.50 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.51 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -1417,6 +1417,70 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 })
             }
+            // v8.51: Replace strict contains()+80% check in q1.gda.gdb(Rect) with IoU matching to remove drag dead zones
+            val gdbLogged = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(morphResizeHelperClass, "gdb", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val dragRect = param.args.getOrNull(0) as? android.graphics.Rect ?: return
+                        if (dragRect.width() <= 0 || dragRect.height() <= 0) return
+                        val list = runCatching {
+                            XposedHelpers.getObjectField(param.thisObject, "gda") as? List<*>
+                        }.getOrNull() ?: return
+                        if (list.isEmpty()) return
+
+                        val dragArea = dragRect.width().toFloat() * dragRect.height().toFloat()
+                        var bestSpan: Any? = null
+                        var bestIou = 0f
+                        var secondIou = 0f
+
+                        for (item in list) {
+                            if (item == null) continue
+                            val candRect = runCatching {
+                                XposedHelpers.callMethod(item, "gdd") as? android.graphics.Rect
+                            }.getOrNull() ?: continue
+                            val candSpan = runCatching {
+                                XposedHelpers.callMethod(item, "gdc")
+                            }.getOrNull() ?: continue
+                            val cx = runCatching { XposedHelpers.getIntField(candSpan, "gda") }.getOrDefault(0)
+                            val cy = runCatching { XposedHelpers.getIntField(candSpan, "gdb") }.getOrDefault(0)
+                            if (cx < 0 || cy < 0) continue
+
+                            val cw = candRect.width()
+                            val ch = candRect.height()
+                            if (cw <= 0 || ch <= 0) continue
+
+                            val il = maxOf(dragRect.left, candRect.left)
+                            val it = maxOf(dragRect.top, candRect.top)
+                            val ir = minOf(dragRect.right, candRect.right)
+                            val ib = minOf(dragRect.bottom, candRect.bottom)
+                            if (ir <= il || ib <= it) continue
+
+                            val interArea = (ir - il).toFloat() * (ib - it).toFloat()
+                            val unionArea = dragArea + (cw.toFloat() * ch.toFloat()) - interArea
+                            if (unionArea <= 0f) continue
+                            val iou = interArea / unionArea
+
+                            if (iou > bestIou) {
+                                secondIou = bestIou
+                                bestIou = iou
+                                bestSpan = candSpan
+                            } else if (iou > secondIou) {
+                                secondIou = iou
+                            }
+                        }
+
+                        if (bestSpan != null && bestIou >= 0.55f && (bestIou - secondIou) >= 0.04f) {
+                            param.result = bestSpan
+                            if (gdbLogged.incrementAndGet() <= 10) {
+                                XposedBridge.log("$TAG q1.gda.gdb() IoU=${"%.2f".format(bestIou)} (2nd=${"%.2f".format(secondIou)}) -> $bestSpan")
+                            }
+                        } else {
+                            param.result = null
+                        }
+                    }
+                })
+            }
         }
 
         // v8.34: Keep touch routing intact & bypass ItemIcon.o3 1x1 clamp cleanly with (0,0,w,h) bounds
@@ -1615,6 +1679,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                             val r0 = runCatching { XposedHelpers.callMethod(self, "gdg") }.getOrNull()
                             val r1 = runCatching { XposedHelpers.callMethod(self, "gde") }.getOrNull()
                             val va = runCatching { XposedHelpers.getObjectField(self, "gdo") as? android.animation.ValueAnimator }.getOrNull()
+                            if (va != null && va.duration > 260L) { va.duration = 260L }
                             XposedBridge.log("$TAG nb.gdk.gdd() start=$r0 end=$r1 dur=${va?.duration} running=${va?.isRunning} scope=${morphScopeDepth.get() ?: 0}")
                         }
                     }
