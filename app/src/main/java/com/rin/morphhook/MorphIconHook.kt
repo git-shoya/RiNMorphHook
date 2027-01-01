@@ -47,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.35 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.36 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -233,120 +233,317 @@ class MorphIconHook : IXposedHookLoadPackage {
                 }
             })
 
-            // v8.35: Wrap non-BitmapDrawable for P4 AND build grid-aligned multi-cell cards when native asset is 1x1
+            // v8.36: Block P5/z5 1x1 resets, cache f/g/h, try native IconRedrawManager, fallback to solid adaptive squircle
             val morphCardLogged = AtomicInteger(0)
-            XposedBridge.hookAllMethods(presenterClass, "f", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val drawable = param.result as? Drawable ?: return
-                    val self = param.thisObject ?: return
-                    val spanArg = param.args.getOrNull(0)
-                    var sx = if (spanArg != null) runCatching { XposedHelpers.getIntField(spanArg, "gdc") }.getOrDefault(1) else 1
-                    var sy = if (spanArg != null) runCatching { XposedHelpers.getIntField(spanArg, "gdd") }.getOrDefault(1) else 1
-                    val isMultiCell = sx > 1 || sy > 1
+            val p5BlockedLogged = AtomicInteger(0)
+            val clean1x1Cache = Collections.synchronizedMap(WeakHashMap<Any, Bitmap>())
+            val folderIconCls = XposedHelpers.findClassIfExists("com.bbk.launcher2.ui.folder.FolderIcon", cl)
 
-                    // Fast path: 1x1 BitmapDrawable or already-expanded multi-cell BitmapDrawable
-                    if (drawable is BitmapDrawable) {
-                        if (!isMultiCell) return
-                        if (drawable.intrinsicWidth > 200 || drawable.intrinsicHeight > 200) return
-                    }
+            fun matchesSpanShape(w: Int, h: Int, sx: Int, sy: Int): Boolean {
+                if (w <= 0 || h <= 0) return false
+                if (sx <= 1 && sy <= 1) return w <= 210 && h <= 210
+                if (sx > 1 && sy == 1) return w > 220 && w > (h * 1.25f)
+                if (sx == 1 && sy > 1) return h > 220 && h > (w * 1.25f)
+                return w > 220 && h > 220 && Math.abs(w - h) <= (maxOf(w, h) * 0.35f)
+            }
 
-                    val ctx = runCatching {
-                        XposedHelpers.getObjectField(self, "gda") as? Context
-                    }.getOrNull() ?: return
+            fun extractAdaptiveBgColor(bmp: Bitmap, ctx: Context): Int {
+                val w = bmp.width
+                val h = bmp.height
+                val counts = HashMap<Int, Int>()
+                val sumR = HashMap<Int, Long>()
+                val sumG = HashMap<Int, Long>()
+                val sumB = HashMap<Int, Long>()
 
-                    val bitmap = when {
-                        drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled -> drawable.bitmap
-                        else -> runCatching {
-                            val gdjClass = XposedHelpers.findClassIfExists("u7.gdj", cl)
-                            if (gdjClass != null) {
-                                XposedHelpers.callStaticMethod(gdjClass, "gdg", drawable) as? Bitmap
-                            } else null
-                        }.getOrNull() ?: run {
-                            val w = drawable.intrinsicWidth.takeIf { it > 0 } ?: 144
-                            val h = drawable.intrinsicHeight.takeIf { it > 0 } ?: 144
-                            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
-                                val canvas = Canvas(bmp)
-                                drawable.setBounds(0, 0, w, h)
-                                drawable.draw(canvas)
-                            }
-                        }
-                    }
+                fun sample(px: Int, py: Int) {
+                    if (px !in 0 until w || py !in 0 until h) return
+                    val c = bmp.getPixel(px, py)
+                    if (android.graphics.Color.alpha(c) < 220) return
+                    val r = android.graphics.Color.red(c)
+                    val g = android.graphics.Color.green(c)
+                    val b = android.graphics.Color.blue(c)
+                    val key = ((r and 0xF0) shl 16) or ((g and 0xF0) shl 8) or (b and 0xF0)
+                    counts[key] = (counts[key] ?: 0) + 1
+                    sumR[key] = (sumR[key] ?: 0L) + r
+                    sumG[key] = (sumG[key] ?: 0L) + g
+                    sumB[key] = (sumB[key] ?: 0L) + b
+                }
 
-                    val kClass = XposedHelpers.findClassIfExists(
-                        "com.bbk.launcher2.launcherCommon.util.k", cl
-                    )
-                    fun wrapBmp(bmp: Bitmap): BitmapDrawable {
-                        return runCatching {
-                            if (kClass != null) {
-                                XposedHelpers.newInstance(kClass, ctx.resources, bmp) as? BitmapDrawable
-                            } else null
-                        }.getOrNull() ?: BitmapDrawable(ctx.resources, bmp)
-                    }
-
-                    var finalDrawable: BitmapDrawable = if (drawable is BitmapDrawable) drawable else wrapBmp(bitmap)
-
-                    if (isMultiCell && bitmap.width <= 200 && bitmap.height <= 200) {
-                        val cellLayout = runCatching { XposedHelpers.callMethod(self, "k5") }.getOrNull()
-                        val cellW = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellWidth") as? Int }.getOrNull() } ?: 196).coerceAtLeast(150)
-                        val cellH = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellHeight") as? Int }.getOrNull() } ?: 240).coerceAtLeast(160)
-                        val gapW = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getWidthGap") as? Int }.getOrNull() } ?: 16).coerceAtLeast(0)
-                        val gapH = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getHeightGap") as? Int }.getOrNull() } ?: 16).coerceAtLeast(0)
-
-                        val baseW = bitmap.width.coerceIn(120, 180)
-                        val baseH = bitmap.height.coerceIn(120, 180)
-                        val maxW = (cellW * sx + gapW * (sx - 1) - 12).coerceAtLeast(baseW)
-                        val maxH = (cellH * sy + gapH * (sy - 1) - 56).coerceAtLeast(baseH)
-                        val cardW = (baseW + (sx - 1) * (cellW + gapW)).coerceIn(baseW, maxW)
-                        val cardH = (baseH + (sy - 1) * (cellH + gapH)).coerceIn(baseH, maxH)
-
-                        val nativeCard = runCatching {
-                            val comp = XposedHelpers.callMethod(self, "getComponentName") as? android.content.ComponentName
-                            if (comp != null) {
-                                XposedHelpers.callStaticMethod(
-                                    presenterClass, "e4",
-                                    self, false, comp.packageName, comp.className, sx, sy, 0, 1
-                                ) as? Bitmap
-                            } else null
-                        }.getOrNull()?.takeIf { !it.isRecycled && (it.width > 200 || it.height > 200) }
-
-                        val cardBmp = nativeCard ?: Bitmap.createBitmap(cardW, cardH, Bitmap.Config.ARGB_8888).also { bmp ->
-                            val c = Canvas(bmp)
-                            val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                                color = android.graphics.Color.argb(82, 255, 255, 255)
-                            }
-                            val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                                style = android.graphics.Paint.Style.STROKE
-                                strokeWidth = 2f
-                                color = android.graphics.Color.argb(115, 255, 255, 255)
-                            }
-                            val pad = 2f
-                            val radius = (minOf(cardW, cardH) * 0.24f).coerceIn(34f, 76f)
-                            val rect = android.graphics.RectF(pad, pad, cardW - pad, cardH - pad)
-                            c.drawRoundRect(rect, radius, radius, bgPaint)
-                            c.drawRoundRect(rect, radius, radius, borderPaint)
-
-                            val scaleRatio = if (sx > 1 && sy > 1) 0.62f else 0.72f
-                            val iconSide = (minOf(cardW, cardH) * scaleRatio).toInt().coerceAtLeast(80)
-                            val left = (cardW - iconSide) / 2
-                            val top = (cardH - iconSide) / 2
-                            val dst = android.graphics.Rect(left, top, left + iconSide, top + iconSide)
-                            val bmpPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
-                            c.drawBitmap(bitmap, null, dst, bmpPaint)
-                        }
-                        finalDrawable = wrapBmp(cardBmp)
-                        if (morphCardLogged.incrementAndGet() <= 25) {
-                            XposedBridge.log("$TAG Built morph card ${cardBmp.width}x${cardBmp.height} span=${sx}x${sy} src=${bitmap.width}x${bitmap.height} cell=${cellW}x${cellH}")
-                        }
-                    }
-
-                    param.result = finalDrawable
-                    if (drawableWrapLogged.compareAndSet(false, true)) {
-                        XposedBridge.log(
-                            "$TAG Wrapped ${drawable.javaClass.name} -> ${finalDrawable.javaClass.name} (${finalDrawable.intrinsicWidth}x${finalDrawable.intrinsicHeight})"
-                        )
+                // Sample mid-edge bands (30%..70% along each side at 10% and 16% inset) to skip transparent rounded corners
+                for (insetPct in intArrayOf(10, 16)) {
+                    val ix = (w * insetPct / 100).coerceIn(1, (w - 2).coerceAtLeast(1))
+                    val iy = (h * insetPct / 100).coerceIn(1, (h - 2).coerceAtLeast(1))
+                    for (t in 30..70 step 4) {
+                        val sxp = (w * t / 100).coerceIn(0, w - 1)
+                        val syp = (h * t / 100).coerceIn(0, h - 1)
+                        sample(sxp, iy)
+                        sample(sxp, (h - 1 - iy).coerceIn(0, h - 1))
+                        sample(ix, syp)
+                        sample((w - 1 - ix).coerceIn(0, w - 1), syp)
                     }
                 }
-            })
+
+                val best = counts.maxByOrNull { it.value }
+                if (best != null && best.value >= 4) {
+                    val n = best.value.toLong()
+                    val r = ((sumR[best.key] ?: 0L) / n).toInt().coerceIn(0, 255)
+                    val g = ((sumG[best.key] ?: 0L) / n).toInt().coerceIn(0, 255)
+                    val b = ((sumB[best.key] ?: 0L) / n).toInt().coerceIn(0, 255)
+                    return android.graphics.Color.rgb(r, g, b)
+                }
+
+                val night = (ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                    android.content.res.Configuration.UI_MODE_NIGHT_YES
+                return if (night) android.graphics.Color.rgb(34, 34, 38) else android.graphics.Color.rgb(244, 244, 248)
+            }
+
+            fun drawableToBitmap(d: Drawable): Bitmap {
+                if (d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled) return d.bitmap
+                return runCatching {
+                    val gdjClass = XposedHelpers.findClassIfExists("u7.gdj", cl)
+                    if (gdjClass != null) XposedHelpers.callStaticMethod(gdjClass, "gdg", d) as? Bitmap else null
+                }.getOrNull() ?: run {
+                    val w = d.intrinsicWidth.takeIf { it > 0 } ?: 144
+                    val h = d.intrinsicHeight.takeIf { it > 0 } ?: 144
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val canvas = Canvas(bmp)
+                        d.setBounds(0, 0, w, h)
+                        d.draw(canvas)
+                    }
+                }
+            }
+
+            fun resolveClean1x1Bitmap(self: Any, fallbackDrawable: Drawable): Bitmap {
+                clean1x1Cache[self]?.takeIf { !it.isRecycled && it.width <= 210 && it.height <= 210 }?.let { return it }
+                val fromIconMgr = runCatching {
+                    val info = XposedHelpers.callMethod(self, "D5")
+                    val mgrCls = XposedHelpers.findClassIfExists(
+                        "com.bbk.launcher2.launcherIcon.data.iconcache.IconManager", cl
+                    )
+                    if (info != null && mgrCls != null) {
+                        val mgr = XposedHelpers.callStaticMethod(mgrCls, "getInstance")
+                        val d = XposedHelpers.callMethod(mgr, "getDrawable", info, true) as? Drawable
+                        if (d != null) drawableToBitmap(d) else null
+                    } else null
+                }.getOrNull()?.takeIf { !it.isRecycled && it.width <= 210 && it.height <= 210 }
+                if (fromIconMgr != null) {
+                    clean1x1Cache[self] = fromIconMgr
+                    return fromIconMgr
+                }
+                val bmp = drawableToBitmap(fallbackDrawable)
+                if (bmp.width <= 210 && bmp.height <= 210) {
+                    clean1x1Cache[self] = bmp
+                }
+                return bmp
+            }
+
+            fun tryNativeRedraw(ctx: Context, self: Any, sx: Int, sy: Int): Bitmap? {
+                val comp = runCatching {
+                    XposedHelpers.callMethod(self, "getComponentName") as? android.content.ComponentName
+                }.getOrNull() ?: return null
+                // 1. Try presenter.e4 first
+                val viaE4 = runCatching {
+                    XposedHelpers.callStaticMethod(
+                        presenterClass, "e4",
+                        self, false, comp.packageName, comp.className, sx, sy, 0, 1
+                    ) as? Bitmap
+                }.getOrNull()?.takeIf { !it.isRecycled && matchesSpanShape(it.width, it.height, sx, sy) }
+                if (viaE4 != null) return viaE4
+
+                // 2. Try IconRedrawManager.createIconBitmap directly
+                return runCatching {
+                    val gdjCls = XposedHelpers.findClassIfExists("u7.gdj", cl)
+                    val gdqCls = XposedHelpers.findClassIfExists("u7.gdq", cl)
+                    val bcGdjCls = XposedHelpers.findClassIfExists("bc.gdj", cl)
+                    val style = gdqCls?.let {
+                        runCatching { XposedHelpers.callStaticMethod(it, "gdj") as? Int }.getOrNull()
+                    } ?: 1
+                    var mgr = gdjCls?.let {
+                        runCatching { XposedHelpers.getStaticObjectField(it, "gdc") }.getOrNull()
+                    }
+                    if (mgr == null && bcGdjCls != null && gdqCls != null) {
+                        val themePath = runCatching {
+                            XposedHelpers.callStaticMethod(gdqCls, "gdn") as? String
+                        }.getOrNull()
+                        if (!themePath.isNullOrEmpty()) {
+                            mgr = runCatching {
+                                XposedHelpers.callStaticMethod(bcGdjCls, "gda", themePath, style)
+                            }.getOrNull()
+                        }
+                    }
+                    if (mgr != null) {
+                        XposedHelpers.callMethod(
+                            mgr, "createIconBitmap",
+                            ctx, comp.packageName, comp.className,
+                            false, sx, sy, false, -1, style, false, false
+                        ) as? Bitmap
+                    } else null
+                }.getOrNull()?.takeIf { !it.isRecycled && matchesSpanShape(it.width, it.height, sx, sy) }
+            }
+
+            fun upgradeMorphDrawable(self: Any, spanArg: Any?, drawable: Drawable): BitmapDrawable? {
+                val iconView = runCatching { XposedHelpers.callMethod(self, "C5") }.getOrNull()
+                if (iconView != null && folderIconCls != null && folderIconCls.isInstance(iconView)) return null
+
+                val sx = if (spanArg != null) runCatching { XposedHelpers.getIntField(spanArg, "gdc") }.getOrDefault(1) else 1
+                val sy = if (spanArg != null) runCatching { XposedHelpers.getIntField(spanArg, "gdd") }.getOrDefault(1) else 1
+                val isMultiCell = sx > 1 || sy > 1
+
+                if (drawable is BitmapDrawable && matchesSpanShape(drawable.intrinsicWidth, drawable.intrinsicHeight, sx, sy)) {
+                    return null
+                }
+
+                val ctx = runCatching {
+                    XposedHelpers.getObjectField(self, "gda") as? Context
+                }.getOrNull() ?: return null
+
+                val kClass = XposedHelpers.findClassIfExists(
+                    "com.bbk.launcher2.launcherCommon.util.k", cl
+                )
+                fun wrapBmp(bmp: Bitmap): BitmapDrawable {
+                    return runCatching {
+                        if (kClass != null) {
+                            XposedHelpers.newInstance(kClass, ctx.resources, bmp) as? BitmapDrawable
+                        } else null
+                    }.getOrNull() ?: BitmapDrawable(ctx.resources, bmp)
+                }
+
+                if (!isMultiCell) {
+                    val cleanBmp = resolveClean1x1Bitmap(self, drawable)
+                    return if (drawable is BitmapDrawable && drawable.bitmap === cleanBmp) null else wrapBmp(cleanBmp)
+                }
+
+                val cleanBmp = resolveClean1x1Bitmap(self, drawable)
+                val cellLayout = runCatching { XposedHelpers.callMethod(self, "k5") }.getOrNull()
+                val cellW = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellWidth") as? Int }.getOrNull() } ?: 253).coerceAtLeast(150)
+                val cellH = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellHeight") as? Int }.getOrNull() } ?: 281).coerceAtLeast(160)
+                val gapW = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getWidthGap") as? Int }.getOrNull() } ?: 16).coerceAtLeast(0)
+                val gapH = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getHeightGap") as? Int }.getOrNull() } ?: 16).coerceAtLeast(0)
+
+                val baseW = cleanBmp.width.coerceIn(136, 184)
+                val baseH = cleanBmp.height.coerceIn(136, 184)
+                val maxW = (cellW * sx + gapW * (sx - 1) - 12).coerceAtLeast(baseW)
+                val maxH = (cellH * sy + gapH * (sy - 1) - 56).coerceAtLeast(baseH)
+                val cardW = (baseW + (sx - 1) * (cellW + gapW)).coerceIn(baseW, maxW)
+                val cardH = (baseH + (sy - 1) * (cellH + gapH)).coerceIn(baseH, maxH)
+
+                val nativeCard = tryNativeRedraw(ctx, self, sx, sy)
+                val mode = if (nativeCard != null) "nativeRedraw" else "adaptiveSolid"
+                val cardBmp = nativeCard ?: Bitmap.createBitmap(cardW, cardH, Bitmap.Config.ARGB_8888).also { bmp ->
+                    val c = Canvas(bmp)
+                    val bgColor = extractAdaptiveBgColor(cleanBmp, ctx)
+                    val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        color = bgColor
+                    }
+                    val radius = (minOf(cardW, cardH) * 0.25f).coerceIn(38f, 84f)
+                    val rect = android.graphics.RectF(0f, 0f, cardW.toFloat(), cardH.toFloat())
+                    c.drawRoundRect(rect, radius, radius, bgPaint)
+
+                    val scaleRatio = if (sx > 1 && sy > 1) 0.78f else 0.84f
+                    val iconSide = (minOf(cardW, cardH) * scaleRatio).toInt().coerceAtLeast(100)
+                    val left = (cardW - iconSide) / 2
+                    val top = (cardH - iconSide) / 2
+                    val dst = android.graphics.Rect(left, top, left + iconSide, top + iconSide)
+                    val bmpPaint = android.graphics.Paint(
+                        android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+                    )
+                    c.drawBitmap(cleanBmp, null, dst, bmpPaint)
+                }
+
+                val cardWrapped = wrapBmp(cardBmp)
+                // Cache into presenter f (2x1), g (1x2), h (2x2) and mark mSupportMorph=true so A5/B5 never fall back to P5
+                runCatching {
+                    when {
+                        sx == 2 && sy == 1 -> XposedHelpers.setObjectField(self, "f", cardWrapped)
+                        sx == 1 && sy == 2 -> XposedHelpers.setObjectField(self, "g", cardWrapped)
+                        sx == 2 && sy == 2 -> XposedHelpers.setObjectField(self, "h", cardWrapped)
+                    }
+                    XposedHelpers.setBooleanField(self, "i", true)
+                }
+                if (morphCardLogged.incrementAndGet() <= 25) {
+                    XposedBridge.log("$TAG Built morph [$mode] ${cardBmp.width}x${cardBmp.height} span=${sx}x${sy} src=${cleanBmp.width}x${cleanBmp.height}")
+                }
+                return cardWrapped
+            }
+
+            // Block r7.gdk.P5() from resetting 3rd-party desktop/hotseat icons back to 1x1 or mutating spanArg
+            runCatching {
+                XposedBridge.hookAllMethods(presenterClass, "P5", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject ?: return
+                        val iconView = runCatching { XposedHelpers.callMethod(self, "C5") }.getOrNull()
+                        if (iconView != null && folderIconCls != null && folderIconCls.isInstance(iconView)) return
+                        val info = runCatching { XposedHelpers.callMethod(self, "D5") }.getOrNull() ?: return
+                        val container = runCatching { XposedHelpers.callMethod(info, "getContainer") as? Long }.getOrNull() ?: return
+                        if (container != -100L && container != -101L) return
+
+                        runCatching { XposedHelpers.setBooleanField(self, "i", true) }
+                        val existing = iconView?.let {
+                            runCatching { XposedHelpers.callMethod(it, "getIcon") as? Drawable }.getOrNull()
+                        }
+                        param.result = existing
+                        if (p5BlockedLogged.incrementAndGet() <= 20) {
+                            XposedBridge.log("$TAG Blocked r7.gdk.P5() 1x1 reset for span=${param.args.getOrNull(0)}")
+                        }
+                    }
+                })
+            }
+
+            // Keep mSupportMorph (r7.gdk.i) = true after z5() for desktop/hotseat app icons
+            runCatching {
+                XposedBridge.hookAllMethods(presenterClass, "z5", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject ?: return
+                        val info = runCatching { XposedHelpers.callMethod(self, "D5") }.getOrNull() ?: return
+                        val container = runCatching { XposedHelpers.callMethod(info, "getContainer") as? Long }.getOrNull() ?: return
+                        if (container == -100L || container == -101L) {
+                            runCatching { XposedHelpers.setBooleanField(self, "i", true) }
+                        }
+                    }
+                })
+            }
+
+            // Prevent pb.w1.X5() ("don't support big icon:") from resetting multi-cell icons to 1x1 on launcher reload
+            val inBindItems = ThreadLocal<Int>()
+            val wsPresenterCls = XposedHelpers.findClassIfExists("pb.w1", cl)
+            val gmGdaForBind = XposedHelpers.findClassIfExists("gm.gda", cl)
+            if (wsPresenterCls != null && gmGdaForBind != null) {
+                runCatching {
+                    XposedBridge.hookAllMethods(wsPresenterCls, "X5", object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            inBindItems.set((inBindItems.get() ?: 0) + 1)
+                        }
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            inBindItems.set(((inBindItems.get() ?: 1) - 1).coerceAtLeast(0))
+                        }
+                    })
+                    XposedBridge.hookAllMethods(gmGdaForBind, "r", object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if ((inBindItems.get() ?: 0) > 0) {
+                                param.result = false
+                            }
+                        }
+                    })
+                }
+            }
+
+            for (drawGetter in listOf("f", "B5")) {
+                XposedBridge.hookAllMethods(presenterClass, drawGetter, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val drawable = param.result as? Drawable ?: return
+                        val self = param.thisObject ?: return
+                        val upgraded = upgradeMorphDrawable(self, param.args.getOrNull(0), drawable)
+                        if (upgraded != null) {
+                            param.result = upgraded
+                            if (drawableWrapLogged.compareAndSet(false, true)) {
+                                XposedBridge.log(
+                                    "$TAG Wrapped ${drawable.javaClass.name} -> ${upgraded.javaClass.name} (${upgraded.intrinsicWidth}x${upgraded.intrinsicHeight})"
+                                )
+                            }
+                        }
+                    }
+                })
+            }
 
             for (mName in listOf("O5", "t4", "i", "d5", "L5", "M5", "Z4", "S4", "P4", "J5")) {
                 runCatching { XposedBridge.hookAllMethods(presenterClass, mName, scopeHook) }
@@ -529,12 +726,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 if (lp != null) {
                                     val sx = runCatching { XposedHelpers.getIntField(targetSpan, "gdc") }.getOrDefault(1)
                                     val sy = runCatching { XposedHelpers.getIntField(targetSpan, "gdd") }.getOrDefault(1)
-                                    for (fName in listOf("cellHSpan", "spanX")) {
-                                        runCatching { XposedHelpers.setIntField(lp, fName, sx) }
-                                    }
-                                    for (fName in listOf("cellVSpan", "spanY")) {
-                                        runCatching { XposedHelpers.setIntField(lp, fName, sy) }
-                                    }
+                                    runCatching { XposedHelpers.callMethod(lp, "gdl", sx) }
+                                    runCatching { XposedHelpers.callMethod(lp, "gdm", sy) }
                                     iconView.layoutParams = lp
                                     iconView.requestLayout()
                                     (iconView.parent as? View)?.requestLayout()
@@ -742,6 +935,14 @@ class MorphIconHook : IXposedHookLoadPackage {
                             val span = runCatching { XposedHelpers.getObjectField(self, spanField) }.getOrNull() ?: return
                             val cloned = cloneU7Gdw(span, snap[0], snap[1], snap[2], snap[3])
                             runCatching { XposedHelpers.setObjectField(self, spanField, cloned) }
+                            val pres = runCatching { XposedHelpers.getObjectField(self, "gdh") }.getOrNull()
+                            if (pres != null) {
+                                if (snap[2] <= 1 && snap[3] <= 1) {
+                                    presenterTargetSpan.remove(pres)
+                                } else {
+                                    presenterTargetSpan[pres] = intArrayOf(snap[0], snap[1], snap[2], snap[3])
+                                }
+                            }
                         }
 
                         override fun afterHookedMethod(param: MethodHookParam) {
@@ -995,7 +1196,14 @@ class MorphIconHook : IXposedHookLoadPackage {
                             }
                         }
                         val curD = param.args.getOrNull(0) as? Drawable
-                        if ((sx > 1 || sy > 1) && spanArg != null && (curD == null || (curD.intrinsicWidth <= 200 && curD.intrinsicHeight <= 200))) {
+                        val shapeOk = curD != null && when {
+                            sx > 1 && sy == 1 -> curD.intrinsicWidth > 220 && curD.intrinsicWidth > curD.intrinsicHeight * 1.25f
+                            sx == 1 && sy > 1 -> curD.intrinsicHeight > 220 && curD.intrinsicHeight > curD.intrinsicWidth * 1.25f
+                            sx > 1 && sy > 1 -> curD.intrinsicWidth > 220 && curD.intrinsicHeight > 220 &&
+                                Math.abs(curD.intrinsicWidth - curD.intrinsicHeight) <= maxOf(curD.intrinsicWidth, curD.intrinsicHeight) * 0.35f
+                            else -> true
+                        }
+                        if ((sx > 1 || sy > 1) && spanArg != null && !shapeOk) {
                             val upgraded = runCatching { XposedHelpers.callMethod(presenter, "f", spanArg) as? Drawable }.getOrNull()
                             if (upgraded != null && (upgraded.intrinsicWidth > 200 || upgraded.intrinsicHeight > 200)) {
                                 param.args[0] = upgraded
