@@ -71,6 +71,54 @@ class MorphIconHook : IXposedHookLoadPackage {
         private fun currentOneCellMaxPx(): Int {
             return (currentTargetIconPx(181) * 1.12f).toInt().coerceAtLeast(220)
         }
+
+        @Volatile
+        private var baseOrigIconPx: Int = 181
+        private val scaledFolderBoxSizes = java.util.concurrent.ConcurrentHashMap<String, IntArray>()
+        private val scaledFolderParamsCache = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        private fun hasOpaqueCorners(bmp: Bitmap): Boolean {
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 16 || h < 16 || bmp.isRecycled) return false
+            val pts = arrayOf(
+                intArrayOf(1, 1),
+                intArrayOf(w - 2, 1),
+                intArrayOf(1, h - 2),
+                intArrayOf(w - 2, h - 2)
+            )
+            var opaque = 0
+            for (pt in pts) {
+                if (android.graphics.Color.alpha(bmp.getPixel(pt[0], pt[1])) > 180) opaque++
+            }
+            return opaque >= 3
+        }
+
+        private fun applySquircleMask(src: Bitmap, outSize: Int): Bitmap {
+            val size = outSize.coerceIn(64, 300)
+            val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(out)
+            val path = android.graphics.Path()
+            val half = size / 2f
+            val r = half - 0.5f
+            val exp = 2.0 / 4.6
+            val steps = 96
+            for (i in 0..steps) {
+                val t = (2.0 * Math.PI * i) / steps
+                val ct = Math.cos(t)
+                val st = Math.sin(t)
+                val x = half + r * Math.signum(ct) * Math.pow(Math.abs(ct), exp).toFloat()
+                val y = half + r * Math.signum(st) * Math.pow(Math.abs(st), exp).toFloat()
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            path.close()
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+            paint.color = android.graphics.Color.WHITE
+            canvas.drawPath(path, paint)
+            paint.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN)
+            canvas.drawBitmap(src, null, android.graphics.Rect(0, 0, size, size), paint)
+            return out
+        }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -79,7 +127,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.38 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.39 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -101,10 +149,14 @@ class MorphIconHook : IXposedHookLoadPackage {
                             effectiveIconScale = 1.0f
                             return
                         }
+                        baseOrigIconPx = orig
                         val cellW = runCatching { XposedHelpers.getIntField(param.thisObject, "t") }.getOrDefault(0)
                         var scaled = Math.round(orig * scale)
                         if (cellW > 120) {
                             scaled = scaled.coerceAtMost((cellW * 0.90f).toInt())
+                        } else {
+                            val screenW = runCatching { android.content.res.Resources.getSystem().displayMetrics.widthPixels }.getOrDefault(1080)
+                            scaled = scaled.coerceAtMost((screenW / 4f * 0.84f).toInt())
                         }
                         scaled = scaled.coerceIn(96, 244)
                         lastScaledIconPx = scaled
@@ -147,6 +199,196 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val eff = effectiveIconScale
                         if (Math.abs(eff - 1.0f) < 0.005f) return
                         param.result = Math.round(orig * eff).coerceIn(96, 244)
+                    }
+                })
+            }
+        }
+
+        // v8.39: Fix square dock icons (scale theme mask + squircle-mask opaque-corner Hotseat bitmaps)
+        val iconMgrCls = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.launcherIcon.data.iconcache.IconManager", cl
+        )
+        val hotseatLogged = AtomicInteger(0)
+        if (iconMgrCls != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(iconMgrCls, "getOldExistThemeMaskIcon", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val bmp = param.result as? Bitmap ?: return
+                        if (effectiveIconScale <= 1.01f || bmp.isRecycled) return
+                        val targetPx = currentTargetIconPx(baseOrigIconPx)
+                        if (bmp.width in 64 until targetPx) {
+                            param.result = Bitmap.createScaledBitmap(bmp, targetPx, targetPx, true)
+                        }
+                    }
+                })
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(iconMgrCls, "getExploreHotseatIcon", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val bmp = param.result as? Bitmap ?: return
+                        if (bmp.isRecycled || bmp.width < 48 || bmp.height < 48) return
+                        val opaque = hasOpaqueCorners(bmp)
+                        val targetPx = if (effectiveIconScale > 1.01f) currentTargetIconPx(baseOrigIconPx) else bmp.width
+                        if (opaque) {
+                            param.result = applySquircleMask(bmp, targetPx)
+                            if (hotseatLogged.incrementAndGet() <= 12) {
+                                XposedBridge.log("$TAG Dock squircle masked ${bmp.width}x${bmp.height} -> ${targetPx}x${targetPx}")
+                            }
+                        } else if (effectiveIconScale > 1.01f && bmp.width < targetPx && Math.abs(bmp.width - bmp.height) <= 8) {
+                            param.result = Bitmap.createScaledBitmap(bmp, targetPx, targetPx, true)
+                        }
+                    }
+                })
+            }
+        }
+
+        // v8.39: Scale folder container + blur dimensions (e7.gdf.gda) to match enlarged j3() icons
+        val e7GdfCls = XposedHelpers.findClassIfExists("e7.gdf", cl)
+        val folderBoxLogged = AtomicInteger(0)
+        if (e7GdfCls != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(e7GdfCls, "gda", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (effectiveIconScale <= 1.01f) return
+                        val obj = param.thisObject ?: return
+                        val isAllApps = runCatching { XposedHelpers.getBooleanField(obj, "gdo") }.getOrDefault(false)
+                        if (isAllApps) return
+                        val sx = runCatching { XposedHelpers.getIntField(obj, "gda") }.getOrDefault(1)
+                        val sy = runCatching { XposedHelpers.getIntField(obj, "gdb") }.getOrDefault(1)
+                        val totalW = runCatching { XposedHelpers.getIntField(obj, "gdh") }.getOrDefault(0)
+                        val totalH = runCatching { XposedHelpers.getIntField(obj, "gdi") }.getOrDefault(0)
+                        val oldPadX = runCatching { XposedHelpers.getIntField(obj, "gdj") }.getOrDefault(0)
+                        val oldPadT = runCatching { XposedHelpers.getIntField(obj, "gdk") }.getOrDefault(0)
+                        val oldPadB = runCatching { XposedHelpers.getIntField(obj, "gdl") }.getOrDefault(0)
+                        if (totalW <= 0 || totalH <= 0) return
+
+                        val targetPx = currentTargetIconPx(baseOrigIconPx)
+                        val delta = (targetPx - baseOrigIconPx).coerceAtLeast(0)
+                        if (delta <= 2) return
+
+                        val newPadX = (oldPadX - delta / 2).coerceAtLeast(8)
+                        val oldTotalV = (oldPadT + oldPadB).coerceAtLeast(1)
+                        val newTotalV = (oldTotalV - delta).coerceAtLeast(16)
+                        val newPadT = Math.round(oldPadT * (newTotalV.toFloat() / oldTotalV.toFloat())).coerceAtLeast(6)
+                        val newPadB = (newTotalV - newPadT).coerceAtLeast(6)
+
+                        val newW = (totalW - 2 * newPadX).coerceAtLeast(targetPx)
+                        val newH = (totalH - newPadT - newPadB).coerceAtLeast(targetPx)
+
+                        XposedHelpers.setIntField(obj, "gdj", newPadX)
+                        XposedHelpers.setIntField(obj, "gdk", newPadT)
+                        XposedHelpers.setIntField(obj, "gdl", newPadB)
+                        XposedHelpers.setIntField(obj, "gdm", newW)
+                        XposedHelpers.setIntField(obj, "gdn", newH)
+
+                        scaledFolderBoxSizes["${sx}x${sy}"] = intArrayOf(newW, newH)
+                        if (folderBoxLogged.incrementAndGet() <= 10) {
+                            XposedBridge.log("$TAG Folder e7.gdf ${sx}x${sy}: ${totalW - 2 * oldPadX}x${totalH - oldTotalV} -> ${newW}x${newH} (padX=$newPadX padT=$newPadT padB=$newPadB)")
+                        }
+                    }
+                })
+            }
+        }
+
+        // v8.39: Scale OriginFolder inner grid & icon size (q7.gda via e7.gdb.p / e7.gdb.o)
+        val e7GdbCls = XposedHelpers.findClassIfExists("e7.gdb", cl)
+        val q7GdaCls = XposedHelpers.findClassIfExists("q7.gda", cl)
+        val folderGridLogged = AtomicInteger(0)
+        if (e7GdbCls != null && q7GdaCls != null) {
+            val scaleFolderParams = fun(orig: Any, morphState: Int): Any {
+                if (effectiveIconScale <= 1.01f) return orig
+                val span = when (morphState) {
+                    3 -> intArrayOf(1, 1)
+                    4 -> intArrayOf(2, 1)
+                    5 -> intArrayOf(1, 2)
+                    6 -> intArrayOf(2, 2)
+                    else -> return orig
+                }
+                val sx = span[0]
+                val sy = span[1]
+                val box = scaledFolderBoxSizes["${sx}x${sy}"] ?: run {
+                    if (e7GdfCls != null) {
+                        runCatching {
+                            val tmp = XposedHelpers.newInstance(e7GdfCls, sx, sy)
+                            intArrayOf(XposedHelpers.getIntField(tmp, "gdm"), XposedHelpers.getIntField(tmp, "gdn"))
+                        }.getOrNull()
+                    } else null
+                } ?: return orig
+
+                val newW = box[0]
+                val newH = box[1]
+                val oldW = XposedHelpers.getIntField(orig, "gda")
+                val oldH = XposedHelpers.getIntField(orig, "gdb")
+                val origGdc = XposedHelpers.getIntField(orig, "gdc")
+                val rotMode = if (origGdc == oldW) 0 else 1
+
+                val cacheKey = "${System.identityHashCode(orig)}_${newW}x${newH}_$rotMode"
+                scaledFolderParamsCache[cacheKey]?.let { return it }
+
+                val cols = XposedHelpers.getIntField(orig, "gde")
+                val rows = XposedHelpers.getIntField(orig, "gdf")
+                val oldPadX = XposedHelpers.getIntField(orig, "gdj")
+                val oldPadY = XposedHelpers.getIntField(orig, "gdk")
+                val smallPadX = XposedHelpers.getIntField(orig, "gdx")
+                val smallPadY = XposedHelpers.getIntField(orig, "gdy")
+                val dFlag = XposedHelpers.getBooleanField(orig, "d")
+                val oldE = XposedHelpers.getFloatField(orig, "e")
+                val oldGapX = XposedHelpers.getIntField(orig, "gdn")
+
+                val isLarge = sx >= 2 || sy >= 2
+                val newPadX = if (isLarge) {
+                    (oldPadX * 0.78f).toInt().coerceIn(18, 32)
+                } else {
+                    (oldPadX * (newW.toFloat() / oldW.coerceAtLeast(1))).toInt().coerceAtLeast(10)
+                }
+                val newPadY = if (isLarge) {
+                    (oldPadY * 0.78f).toInt().coerceIn(18, 36)
+                } else {
+                    (oldPadY * (newH.toFloat() / oldH.coerceAtLeast(1))).toInt().coerceAtLeast(10)
+                }
+                val newGapX = if (isLarge) {
+                    (oldGapX * 0.80f).toInt().coerceIn(14, 24)
+                } else {
+                    (oldGapX * (newW.toFloat() / oldW.coerceAtLeast(1))).toInt().coerceAtLeast(6)
+                }
+                val newE = if (isLarge) maxOf(oldE, 0.96f).coerceAtMost(0.98f) else maxOf(oldE, 0.92f).coerceAtMost(0.96f)
+
+                val rebuilt = runCatching {
+                    val inst = XposedHelpers.newInstance(
+                        q7GdaCls,
+                        newW, newH, cols, rows,
+                        newPadX, newPadY, smallPadX, smallPadY,
+                        dFlag, newE, newGapX
+                    )
+                    XposedHelpers.callMethod(inst, "gdc")
+                    XposedHelpers.callMethod(inst, "gdn", rotMode)
+                    inst
+                }.getOrNull() ?: return orig
+
+                scaledFolderParamsCache[cacheKey] = rebuilt
+                if (folderGridLogged.incrementAndGet() <= 10) {
+                    val oldIcon = runCatching { XposedHelpers.getIntField(orig, "gdt") }.getOrDefault(0)
+                    val newIcon = runCatching { XposedHelpers.getIntField(rebuilt, "gdt") }.getOrDefault(0)
+                    XposedBridge.log("$TAG Folder q7.gda state=$morphState (${sx}x${sy} ${cols}x${rows}): box ${oldW}x${oldH}->${newW}x${newH} innerIcon ${oldIcon}->${newIcon}px e=${"%.2f".format(newE)}")
+                }
+                return rebuilt
+            }
+
+            runCatching {
+                XposedBridge.hookAllMethods(e7GdbCls, "p", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result ?: return
+                        val state = param.args.getOrNull(3) as? Int ?: return
+                        param.result = scaleFolderParams(orig, state)
+                    }
+                })
+            }
+            runCatching {
+                XposedBridge.hookAllMethods(e7GdbCls, "o", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result ?: return
+                        val state = param.args.getOrNull(2) as? Int ?: return
+                        param.result = scaleFolderParams(orig, state)
                     }
                 })
             }
@@ -1182,12 +1424,29 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val oldI1 = param.getObjectExtra("rin_o3_old_i1") as? Boolean
                         if (oldI1 == null) {
                             // Expand cached 1x1 square drawables to scaled targetPx (skip tiny thumbnails inside OriginFolder)
-                            if (effectiveIconScale > 1.01f && !iconView.javaClass.name.contains("OriginFolderClickIcon")) {
-                                val targetPx = currentTargetIconPx(181)
-                                val iw = res.intrinsicWidth
-                                val ih = res.intrinsicHeight
-                                if (iw in 100 until targetPx && ih in 100 until targetPx && Math.abs(iw - ih) <= 8) {
-                                    res.setBounds(0, 0, targetPx, targetPx)
+                            if (!iconView.javaClass.name.contains("OriginFolderClickIcon")) {
+                                val targetPx = currentTargetIconPx(baseOrigIconPx)
+                                val container = runCatching { XposedHelpers.callMethod(iconView, "getItemContainer") as? Long }.getOrNull() ?: -100L
+                                if (container == -101L && res is android.graphics.drawable.BitmapDrawable) {
+                                    val bmp = res.bitmap
+                                    if (bmp != null && !bmp.isRecycled && hasOpaqueCorners(bmp)) {
+                                        val masked = applySquircleMask(bmp, if (effectiveIconScale > 1.01f) targetPx else bmp.width)
+                                        val kCls = XposedHelpers.findClassIfExists("com.bbk.launcher2.launcherCommon.util.k", iconView.javaClass.classLoader)
+                                        val wrapped = if (kCls != null) {
+                                            runCatching { XposedHelpers.newInstance(kCls, iconView.resources, masked) as? Drawable }.getOrNull()
+                                        } else null
+                                        val finalD = wrapped ?: android.graphics.drawable.BitmapDrawable(iconView.resources, masked)
+                                        finalD.setBounds(0, 0, masked.width, masked.height)
+                                        param.result = finalD
+                                        return
+                                    }
+                                }
+                                if (effectiveIconScale > 1.01f) {
+                                    val iw = res.intrinsicWidth
+                                    val ih = res.intrinsicHeight
+                                    if (iw in 100 until targetPx && ih in 100 until targetPx && Math.abs(iw - ih) <= 8) {
+                                        res.setBounds(0, 0, targetPx, targetPx)
+                                    }
                                 }
                             }
                             return
