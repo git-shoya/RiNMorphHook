@@ -131,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.48 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.49 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -1365,11 +1365,29 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        // Allow 1x2 and 2x1 folder resize snap candidates in q1.gda.gdg()
+        // v8.49: Keep gm.gda.y()=false (phone) in q1.gda.gdg() so 1x2 & 2x1 folder drag candidates are included
         val morphResizeHelperClass = XposedHelpers.findClassIfExists("q1.gda", cl)
         if (morphResizeHelperClass != null) {
+            val gdgLogged = AtomicInteger(0)
             runCatching {
-                XposedBridge.hookAllMethods(morphResizeHelperClass, "gdg", folderAnimScopeHook)
+                XposedBridge.hookAllMethods(morphResizeHelperClass, "gdg", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (gdgLogged.incrementAndGet() <= 6) {
+                            val list = runCatching {
+                                XposedHelpers.getObjectField(param.thisObject, "gda") as? List<*>
+                            }.getOrNull()
+                            val spans = list?.mapNotNull { item ->
+                                runCatching {
+                                    val gdw = XposedHelpers.callMethod(item, "gdc")
+                                    val sx = XposedHelpers.getIntField(gdw, "gdc")
+                                    val sy = XposedHelpers.getIntField(gdw, "gdd")
+                                    "${sx}x${sy}"
+                                }.getOrNull()
+                            }?.distinct()?.joinToString(",")
+                            XposedBridge.log("$TAG q1.gda.gdg() candidates=${list?.size ?: -1} spans=[$spans]")
+                        }
+                    }
+                })
             }
         }
 
@@ -1489,8 +1507,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         // 5. Fix NullPointerException in nb.gdk.gdd() when resizing folders
         val folderMorphAnimClass = XposedHelpers.findClassIfExists("nb.gdk", cl)
         if (folderMorphAnimClass != null) {
-            runCatching { XposedBridge.hookAllConstructors(folderMorphAnimClass, folderAnimScopeHook) }
-            runCatching { XposedBridge.hookAllMethods(folderMorphAnimClass, "gdh", folderAnimScopeHook) }
+            // v8.49: Do not force gm.gda.y()=true (tablet) in nb.gdk
             // v8.48: Pause morphScopeDepth inside e7.gdb.p/o and nb.gdk.gdh so gm.gda.x() stays true and Global r(...) keys hit
             val savedDepthE7 = ThreadLocal<Int>()
             val savedDepthGdh = ThreadLocal<Int>()
