@@ -47,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.36 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.37 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -678,18 +678,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val self = param.thisObject
                         val span = param.args.getOrNull(0)
                         if (self != null && span != null) {
-                            val icon = runCatching { XposedHelpers.callMethod(self, "C5") }.getOrNull()
-                            val cur = if (icon != null) runCatching { XposedHelpers.callMethod(icon, "getCellAndSpan") }.getOrNull() else null
-                            if (cur != null) {
-                                val curX = runCatching { XposedHelpers.getIntField(cur, "gda") }.getOrNull()
-                                val curY = runCatching { XposedHelpers.getIntField(cur, "gdb") }.getOrNull()
-                                val tgtX = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrNull()
-                                val tgtY = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrNull()
-                                if (curX != null && curY != null && (tgtX != curX || tgtY != curY)) {
-                                    runCatching { XposedHelpers.setIntField(span, "gda", curX) }
-                                    runCatching { XposedHelpers.setIntField(span, "gdb", curY) }
-                                }
-                            }
+                            // v8.37: Keep launcher's target (gda, gdb) so left/up resizing expands in the dragged direction
                             val p4Sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
                             val p4Sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
                             if (p4Sx <= 1 && p4Sy <= 1) {
@@ -762,8 +751,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                         icon?.post {
                             val lp = icon.layoutParams
                             if (lp != null) {
-                                runCatching { XposedHelpers.setIntField(lp, "cellHSpan", sx) }
-                                runCatching { XposedHelpers.setIntField(lp, "cellVSpan", sy) }
+                                runCatching { XposedHelpers.callMethod(lp, "gdl", sx) }
+                                runCatching { XposedHelpers.callMethod(lp, "gdm", sy) }
                                 icon.layoutParams = lp
                             }
                             icon.requestLayout()
@@ -957,12 +946,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 if (lp != null && span != null) {
                                     val sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
                                     val sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
-                                    for (fName in listOf("cellHSpan", "spanX")) {
-                                        runCatching { XposedHelpers.setIntField(lp, fName, sx) }
-                                    }
-                                    for (fName in listOf("cellVSpan", "spanY")) {
-                                        runCatching { XposedHelpers.setIntField(lp, fName, sy) }
-                                    }
+                                    runCatching { XposedHelpers.callMethod(lp, "gdl", sx) }
+                                    runCatching { XposedHelpers.callMethod(lp, "gdm", sy) }
                                     iconView.layoutParams = lp
                                 }
                                 iconView.requestLayout()
@@ -1166,12 +1151,14 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val match = presenterTargetSpan.entries.firstOrNull { (pres, _) ->
                             runCatching { XposedHelpers.callMethod(pres, "D5") }.getOrNull() === info
                         } ?: return
-                        val (cx, cy, sx, sy) = match.value
-                        runCatching {
-                            XposedHelpers.setIntField(gdkArg, "gda", cx)
-                            XposedHelpers.setIntField(gdkArg, "gdb", cy)
-                            XposedHelpers.setIntField(gdkArg, "gdc", sx)
-                            XposedHelpers.setIntField(gdkArg, "gdd", sy)
+                        val (_, _, sx, sy) = match.value
+                        val argSx = runCatching { XposedHelpers.getIntField(gdkArg, "gdc") }.getOrDefault(1)
+                        val argSy = runCatching { XposedHelpers.getIntField(gdkArg, "gdd") }.getOrDefault(1)
+                        if (argSx <= 1 && argSy <= 1 && (sx > 1 || sy > 1)) {
+                            runCatching {
+                                XposedHelpers.setIntField(gdkArg, "gdc", sx)
+                                XposedHelpers.setIntField(gdkArg, "gdd", sy)
+                            }
                         }
                     }
                 })
@@ -1184,17 +1171,34 @@ class MorphIconHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val iconView = param.thisObject as? View ?: return
                         val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
-                        val snap = presenterTargetSpan[presenter] ?: return
-                        val (cx, cy, sx, sy) = snap
-                        val spanArg = param.args.getOrNull(1)
-                        if (spanArg != null) {
+                        val spanArg = param.args.getOrNull(1) ?: return
+                        val info = runCatching { XposedHelpers.callMethod(presenter, "D5") }.getOrNull()
+                        val container = info?.let { runCatching { XposedHelpers.callMethod(it, "getContainer") as? Long }.getOrNull() }
+                        if (container != null && container != -100L && container != -101L) {
+                            presenterTargetSpan.remove(presenter)
+                            return
+                        }
+
+                        val argCx = runCatching { XposedHelpers.getIntField(spanArg, "gda") }.getOrDefault(0)
+                        val argCy = runCatching { XposedHelpers.getIntField(spanArg, "gdb") }.getOrDefault(0)
+                        var sx = runCatching { XposedHelpers.getIntField(spanArg, "gdc") }.getOrDefault(1)
+                        var sy = runCatching { XposedHelpers.getIntField(spanArg, "gdd") }.getOrDefault(1)
+
+                        if (sx > 1 || sy > 1) {
+                            // Keep new (argCx, argCy) from drag-and-drop or directional resize
+                            presenterTargetSpan[presenter] = intArrayOf(argCx, argCy, sx, sy)
+                        } else {
+                            val snap = presenterTargetSpan[presenter] ?: return
+                            if (snap[2] <= 1 && snap[3] <= 1) return
+                            sx = snap[2]
+                            sy = snap[3]
                             runCatching {
-                                XposedHelpers.setIntField(spanArg, "gda", cx)
-                                XposedHelpers.setIntField(spanArg, "gdb", cy)
                                 XposedHelpers.setIntField(spanArg, "gdc", sx)
                                 XposedHelpers.setIntField(spanArg, "gdd", sy)
                             }
+                            presenterTargetSpan[presenter] = intArrayOf(argCx, argCy, sx, sy)
                         }
+
                         val curD = param.args.getOrNull(0) as? Drawable
                         val shapeOk = curD != null && when {
                             sx > 1 && sy == 1 -> curD.intrinsicWidth > 220 && curD.intrinsicWidth > curD.intrinsicHeight * 1.25f
@@ -1203,13 +1207,13 @@ class MorphIconHook : IXposedHookLoadPackage {
                                 Math.abs(curD.intrinsicWidth - curD.intrinsicHeight) <= maxOf(curD.intrinsicWidth, curD.intrinsicHeight) * 0.35f
                             else -> true
                         }
-                        if ((sx > 1 || sy > 1) && spanArg != null && !shapeOk) {
+                        if ((sx > 1 || sy > 1) && !shapeOk) {
                             val upgraded = runCatching { XposedHelpers.callMethod(presenter, "f", spanArg) as? Drawable }.getOrNull()
                             if (upgraded != null && (upgraded.intrinsicWidth > 200 || upgraded.intrinsicHeight > 200)) {
                                 param.args[0] = upgraded
                             }
                         }
-                        XposedBridge.log("$TAG Y8 before forced span=($cx,$cy:${sx}x${sy}) d=${(param.args.getOrNull(0) as? Drawable)?.let { "${it.intrinsicWidth}x${it.intrinsicHeight}" }}")
+                        XposedBridge.log("$TAG Y8 before span=($argCx,$argCy:${sx}x${sy}) d=${(param.args.getOrNull(0) as? Drawable)?.let { "${it.intrinsicWidth}x${it.intrinsicHeight}" }}")
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
