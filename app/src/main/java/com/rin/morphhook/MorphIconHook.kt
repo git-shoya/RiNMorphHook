@@ -39,6 +39,38 @@ class MorphIconHook : IXposedHookLoadPackage {
 
         @Volatile
         private var cachedMorphLayoutId: Int = -1
+
+        @Volatile
+        private var cachedIconScale: Float = -1f
+        @Volatile
+        private var effectiveIconScale: Float = 1.16f
+        @Volatile
+        private var lastScaledIconPx: Int = 0
+        private val inLayoutSizeHook = ThreadLocal<Int>()
+
+        private fun getIconScale(): Float {
+            val cur = cachedIconScale
+            if (cur > 0f) return cur
+            val loaded = runCatching {
+                val app = android.app.AndroidAppHelper.currentApplication()
+                if (app != null) {
+                    android.provider.Settings.Global.getFloat(app.contentResolver, "rin_icon_scale", 1.16f)
+                } else 1.16f
+            }.getOrDefault(1.16f).coerceIn(0.80f, 1.35f)
+            cachedIconScale = loaded
+            effectiveIconScale = loaded
+            return loaded
+        }
+
+        private fun currentTargetIconPx(fallback: Int = 181): Int {
+            val px = lastScaledIconPx
+            if (px > 0) return px
+            return Math.round(fallback * getIconScale()).coerceIn(96, 244)
+        }
+
+        private fun currentOneCellMaxPx(): Int {
+            return (currentTargetIconPx(181) * 1.12f).toInt().coerceAtLeast(220)
+        }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -47,7 +79,78 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.37 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.38 into ${lpparam.packageName}")
+
+        // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
+        val envMainCls = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.environment.LauncherEnvironmentManagerMain", cl
+        )
+        val a3GdhCls = XposedHelpers.findClassIfExists("a3.gdh", cl)
+        val vbGdhCls = XposedHelpers.findClassIfExists("vb.gdh", cl)
+        val j3Logged = AtomicBoolean(false)
+
+        if (envMainCls != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(envMainCls, "j3", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result as? Int ?: return
+                        if (orig <= 0) return
+                        val scale = getIconScale()
+                        if (Math.abs(scale - 1.0f) < 0.005f) {
+                            lastScaledIconPx = orig
+                            effectiveIconScale = 1.0f
+                            return
+                        }
+                        val cellW = runCatching { XposedHelpers.getIntField(param.thisObject, "t") }.getOrDefault(0)
+                        var scaled = Math.round(orig * scale)
+                        if (cellW > 120) {
+                            scaled = scaled.coerceAtMost((cellW * 0.90f).toInt())
+                        }
+                        scaled = scaled.coerceIn(96, 244)
+                        lastScaledIconPx = scaled
+                        effectiveIconScale = scaled.toFloat() / orig.toFloat()
+                        param.result = scaled
+                        if (j3Logged.compareAndSet(false, true)) {
+                            XposedBridge.log("$TAG Global icon scale active: orig=${orig}px -> ${scaled}px (req=$scale eff=${"%.3f".format(effectiveIconScale)} cellW=$cellW)")
+                        }
+                    }
+                })
+            }
+        }
+
+        if (a3GdhCls != null) {
+            val layoutScaleHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    inLayoutSizeHook.set((inLayoutSizeHook.get() ?: 0) + 1)
+                }
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val depth = ((inLayoutSizeHook.get() ?: 1) - 1).coerceAtLeast(0)
+                    inLayoutSizeHook.set(depth)
+                    if (depth > 0) return
+                    val orig = param.result as? Int ?: return
+                    if (orig <= 0) return
+                    val eff = effectiveIconScale
+                    if (Math.abs(eff - 1.0f) < 0.005f) return
+                    param.result = Math.round(orig * eff).coerceIn(96, 244)
+                }
+            }
+            runCatching { XposedBridge.hookAllMethods(a3GdhCls, "gdc", layoutScaleHook) }
+            runCatching { XposedBridge.hookAllMethods(a3GdhCls, "gdl", layoutScaleHook) }
+        }
+
+        if (vbGdhCls != null) {
+            runCatching {
+                XposedBridge.hookAllMethods(vbGdhCls, "gdb", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result as? Int ?: return
+                        if (orig <= 0) return
+                        val eff = effectiveIconScale
+                        if (Math.abs(eff - 1.0f) < 0.005f) return
+                        param.result = Math.round(orig * eff).coerceIn(96, 244)
+                    }
+                })
+            }
+        }
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -241,10 +344,12 @@ class MorphIconHook : IXposedHookLoadPackage {
 
             fun matchesSpanShape(w: Int, h: Int, sx: Int, sy: Int): Boolean {
                 if (w <= 0 || h <= 0) return false
-                if (sx <= 1 && sy <= 1) return w <= 210 && h <= 210
-                if (sx > 1 && sy == 1) return w > 220 && w > (h * 1.25f)
-                if (sx == 1 && sy > 1) return h > 220 && h > (w * 1.25f)
-                return w > 220 && h > 220 && Math.abs(w - h) <= (maxOf(w, h) * 0.35f)
+                val oneMax = currentOneCellMaxPx()
+                val multiMin = (currentTargetIconPx(181) * 1.22f).toInt().coerceAtLeast(220)
+                if (sx <= 1 && sy <= 1) return w <= oneMax && h <= oneMax
+                if (sx > 1 && sy == 1) return w > multiMin && w > (h * 1.25f)
+                if (sx == 1 && sy > 1) return h > multiMin && h > (w * 1.25f)
+                return w > multiMin && h > multiMin && Math.abs(w - h) <= (maxOf(w, h) * 0.35f)
             }
 
             fun extractAdaptiveBgColor(bmp: Bitmap, ctx: Context): Int {
@@ -314,7 +419,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
 
             fun resolveClean1x1Bitmap(self: Any, fallbackDrawable: Drawable): Bitmap {
-                clean1x1Cache[self]?.takeIf { !it.isRecycled && it.width <= 210 && it.height <= 210 }?.let { return it }
+                clean1x1Cache[self]?.takeIf { !it.isRecycled && it.width <= currentOneCellMaxPx() && it.height <= currentOneCellMaxPx() }?.let { return it }
                 val fromIconMgr = runCatching {
                     val info = XposedHelpers.callMethod(self, "D5")
                     val mgrCls = XposedHelpers.findClassIfExists(
@@ -325,13 +430,13 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val d = XposedHelpers.callMethod(mgr, "getDrawable", info, true) as? Drawable
                         if (d != null) drawableToBitmap(d) else null
                     } else null
-                }.getOrNull()?.takeIf { !it.isRecycled && it.width <= 210 && it.height <= 210 }
+                }.getOrNull()?.takeIf { !it.isRecycled && it.width <= currentOneCellMaxPx() && it.height <= currentOneCellMaxPx() }
                 if (fromIconMgr != null) {
                     clean1x1Cache[self] = fromIconMgr
                     return fromIconMgr
                 }
                 val bmp = drawableToBitmap(fallbackDrawable)
-                if (bmp.width <= 210 && bmp.height <= 210) {
+                if (bmp.width <= currentOneCellMaxPx() && bmp.height <= currentOneCellMaxPx()) {
                     clean1x1Cache[self] = bmp
                 }
                 return bmp
@@ -420,8 +525,9 @@ class MorphIconHook : IXposedHookLoadPackage {
                 val gapW = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getWidthGap") as? Int }.getOrNull() } ?: 16).coerceAtLeast(0)
                 val gapH = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getHeightGap") as? Int }.getOrNull() } ?: 16).coerceAtLeast(0)
 
-                val baseW = cleanBmp.width.coerceIn(136, 184)
-                val baseH = cleanBmp.height.coerceIn(136, 184)
+                val target1x1 = currentTargetIconPx(181)
+                val baseW = maxOf(cleanBmp.width, target1x1).coerceIn(136, (cellW - 12).coerceAtLeast(184))
+                val baseH = maxOf(cleanBmp.height, target1x1).coerceIn(136, (cellW - 12).coerceAtLeast(184))
                 val maxW = (cellW * sx + gapW * (sx - 1) - 12).coerceAtLeast(baseW)
                 val maxH = (cellH * sy + gapH * (sy - 1) - 56).coerceAtLeast(baseH)
                 val cardW = (baseW + (sx - 1) * (cellW + gapW)).coerceIn(baseW, maxW)
@@ -1061,7 +1167,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                         if (!morphIconClass.isInstance(iconView)) return
                         val (sx, sy) = resolveSpan(iconView)
                         val argD = param.args.getOrNull(0) as? Drawable
-                        val isLargeArg = argD != null && (argD.intrinsicWidth > 185 || argD.intrinsicHeight > 185)
+                        val oneMax = currentOneCellMaxPx()
+                        val isLargeArg = argD != null && (argD.intrinsicWidth > oneMax || argD.intrinsicHeight > oneMax)
                         if (sx <= 1 && sy <= 1 && !isLargeArg) return
                         val oldI1 = runCatching { XposedHelpers.getBooleanField(iconView, "I1") }.getOrDefault(false)
                         param.setObjectExtra("rin_o3_old_i1", oldI1)
@@ -1070,17 +1177,30 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val oldI1 = param.getObjectExtra("rin_o3_old_i1") as? Boolean ?: return
                         val iconView = param.thisObject as? View ?: return
+                        val res = param.result as? Drawable ?: return
+                        val oldI1 = param.getObjectExtra("rin_o3_old_i1") as? Boolean
+                        if (oldI1 == null) {
+                            // Expand cached 1x1 square drawables to scaled targetPx (skip tiny thumbnails inside OriginFolder)
+                            if (effectiveIconScale > 1.01f && !iconView.javaClass.name.contains("OriginFolderClickIcon")) {
+                                val targetPx = currentTargetIconPx(181)
+                                val iw = res.intrinsicWidth
+                                val ih = res.intrinsicHeight
+                                if (iw in 100 until targetPx && ih in 100 until targetPx && Math.abs(iw - ih) <= 8) {
+                                    res.setBounds(0, 0, targetPx, targetPx)
+                                }
+                            }
+                            return
+                        }
                         runCatching { XposedHelpers.setBooleanField(iconView, "I1", oldI1) }
                         val span = param.getObjectExtra("rin_o3_span") as? IntArray ?: return
-                        val res = param.result as? Drawable ?: return
                         val iw = res.intrinsicWidth
                         val ih = res.intrinsicHeight
                         if (iw > 0 && ih > 0) {
                             // Never use non-zero left/top; TextView centers top compoundDrawables itself.
                             res.setBounds(0, 0, iw, ih)
-                            if (res.javaClass.name == "u7.gds" && (iw > 180 || ih > 180)) {
+                            val oneMax = currentOneCellMaxPx()
+                            if (res.javaClass.name == "u7.gds" && (iw > oneMax || ih > oneMax)) {
                                 runCatching { XposedHelpers.setFloatField(res, "gdb", 1.0f) }
                             }
                             if (o3Logged.incrementAndGet() <= 20) {
@@ -1200,16 +1320,18 @@ class MorphIconHook : IXposedHookLoadPackage {
                         }
 
                         val curD = param.args.getOrNull(0) as? Drawable
+                        val multiMin = (currentTargetIconPx(181) * 1.22f).toInt().coerceAtLeast(220)
+                        val oneMax = currentOneCellMaxPx()
                         val shapeOk = curD != null && when {
-                            sx > 1 && sy == 1 -> curD.intrinsicWidth > 220 && curD.intrinsicWidth > curD.intrinsicHeight * 1.25f
-                            sx == 1 && sy > 1 -> curD.intrinsicHeight > 220 && curD.intrinsicHeight > curD.intrinsicWidth * 1.25f
-                            sx > 1 && sy > 1 -> curD.intrinsicWidth > 220 && curD.intrinsicHeight > 220 &&
+                            sx > 1 && sy == 1 -> curD.intrinsicWidth > multiMin && curD.intrinsicWidth > curD.intrinsicHeight * 1.25f
+                            sx == 1 && sy > 1 -> curD.intrinsicHeight > multiMin && curD.intrinsicHeight > curD.intrinsicWidth * 1.25f
+                            sx > 1 && sy > 1 -> curD.intrinsicWidth > multiMin && curD.intrinsicHeight > multiMin &&
                                 Math.abs(curD.intrinsicWidth - curD.intrinsicHeight) <= maxOf(curD.intrinsicWidth, curD.intrinsicHeight) * 0.35f
                             else -> true
                         }
                         if ((sx > 1 || sy > 1) && !shapeOk) {
                             val upgraded = runCatching { XposedHelpers.callMethod(presenter, "f", spanArg) as? Drawable }.getOrNull()
-                            if (upgraded != null && (upgraded.intrinsicWidth > 200 || upgraded.intrinsicHeight > 200)) {
+                            if (upgraded != null && (upgraded.intrinsicWidth > oneMax || upgraded.intrinsicHeight > oneMax)) {
                                 param.args[0] = upgraded
                             }
                         }
