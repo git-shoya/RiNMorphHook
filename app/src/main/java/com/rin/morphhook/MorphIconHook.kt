@@ -131,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.43 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.44 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -273,32 +273,20 @@ class MorphIconHook : IXposedHookLoadPackage {
         val folderGridLogged = AtomicInteger(0)
         if (e7GdbCls != null && q7GdaCls != null) {
             val scaleFolderParams = fun(orig: Any, morphState: Int): Any {
+                if (effectiveIconScale <= 1.01f) return orig
+                if (morphState !in 3..6) return orig
+
                 val oldW = XposedHelpers.getIntField(orig, "gda")
                 val oldH = XposedHelpers.getIntField(orig, "gdb")
                 if (oldW <= 0 || oldH <= 0) return orig
                 val origGdc = XposedHelpers.getIntField(orig, "gdc")
                 val rotMode = if (origGdc == oldW) 0 else 1
 
-                val rin4x2 = runCatching {
-                    val app = android.app.AndroidAppHelper.currentApplication()
-                    app != null && android.provider.Settings.Global.getInt(app.contentResolver, "rin_folder_4x2", 0) == 1
-                }.getOrDefault(false)
-                val want4x2 = morphState == 8 || (rin4x2 && morphState in listOf(4, 6))
-
-                if (!want4x2 && effectiveIconScale <= 1.01f) return orig
-                if (morphState !in 3..6 && !want4x2) return orig
-
-                val origCols = XposedHelpers.getIntField(orig, "gde").coerceAtLeast(1)
-                val origRows = XposedHelpers.getIntField(orig, "gdf").coerceAtLeast(1)
-                val cols = if (want4x2) 6 else origCols
-                val rows = if (want4x2) 3 else origRows
-
-                val targetW = if (want4x2) maxOf(oldW * 2, (oldW * 1.92f).toInt()) else oldW
-                val targetH = if (want4x2) maxOf(oldH, (oldW * 0.92f).toInt()) else oldH
-
-                val cacheKey = "${System.identityHashCode(orig)}_${if (want4x2) "4x2" else "innerBig"}_${cols}x${rows}_${targetW}x${targetH}_$rotMode"
+                val cacheKey = "${System.identityHashCode(orig)}_v844_$rotMode"
                 scaledFolderParamsCache[cacheKey]?.let { return it }
 
+                val cols = XposedHelpers.getIntField(orig, "gde")
+                val rows = XposedHelpers.getIntField(orig, "gdf")
                 val oldPadX = XposedHelpers.getIntField(orig, "gdj")
                 val oldPadY = XposedHelpers.getIntField(orig, "gdk")
                 val smallPadX = XposedHelpers.getIntField(orig, "gdx")
@@ -307,43 +295,24 @@ class MorphIconHook : IXposedHookLoadPackage {
                 val oldE = XposedHelpers.getFloatField(orig, "e")
                 val oldGapX = XposedHelpers.getIntField(orig, "gdn")
 
-                val safePadX = if (want4x2) (targetW / 24).coerceIn(14, 28)
-                    else if (morphState >= 4) (oldPadX * 0.55f).toInt().coerceIn(12, 24)
-                    else (oldPadX * 0.70f).toInt().coerceAtLeast(8)
-                val safePadY = if (want4x2) (targetH / 18).coerceIn(14, 26)
-                    else if (morphState >= 4) (oldPadY * 0.55f).toInt().coerceIn(12, 24)
-                    else (oldPadY * 0.70f).toInt().coerceAtLeast(8)
-                val safeGapX = if (want4x2) (targetW / 56).coerceIn(10, 20)
-                    else if (morphState >= 4) (oldGapX * 0.55f).toInt().coerceIn(8, 16)
-                    else (oldGapX * 0.70f).toInt().coerceAtLeast(6)
-                val newE = if (want4x2) 0.94f
-                    else if (morphState >= 4) maxOf(oldE, 0.96f).coerceAtMost(0.98f)
-                    else maxOf(oldE, 0.92f).coerceAtMost(0.96f)
+                val isLarge = morphState >= 4
+                val newPadX = if (isLarge) (oldPadX * 0.65f).toInt().coerceIn(14, 26) else (oldPadX * 0.78f).toInt().coerceAtLeast(8)
+                val newPadY = if (isLarge) (oldPadY * 0.65f).toInt().coerceIn(14, 26) else (oldPadY * 0.78f).toInt().coerceAtLeast(8)
+                val newGapX = if (isLarge) (oldGapX * 0.65f).toInt().coerceIn(10, 18) else (oldGapX * 0.78f).toInt().coerceAtLeast(6)
+                val newE = if (isLarge) maxOf(oldE, 0.96f).coerceAtMost(0.98f) else maxOf(oldE, 0.92f).coerceAtMost(0.96f)
 
                 val rebuilt = runCatching {
                     val inst = XposedHelpers.newInstance(
                         q7GdaCls,
-                        targetW, targetH, cols, rows,
-                        safePadX, safePadY, smallPadX, smallPadY,
-                        dFlag, newE, safeGapX
+                        oldW, oldH, cols, rows,
+                        newPadX, newPadY, smallPadX, smallPadY,
+                        dFlag, newE, newGapX
                     )
                     XposedHelpers.callMethod(inst, "gdc")
                     XposedHelpers.callMethod(inst, "gdn", rotMode)
                     val gdt = XposedHelpers.getIntField(inst, "gdt")
                     val gdu = XposedHelpers.getIntField(inst, "gdu")
-                    if (gdt < 48 || gdu < 48) {
-                        // Fallback: preserve stock inner icon size rather than collapsing to a corner strip
-                        XposedHelpers.setIntField(inst, "gdt", XposedHelpers.getIntField(orig, "gdt"))
-                        XposedHelpers.setIntField(inst, "gdu", XposedHelpers.getIntField(orig, "gdu"))
-                        XposedHelpers.setIntField(inst, "gdg", cols)
-                        XposedHelpers.setIntField(inst, "gdi", rows)
-                        if (folderGridLogged.incrementAndGet() <= 16) {
-                            XposedBridge.log("$TAG Folder q7.gda fallback state=$morphState 4x2=$want4x2 (${cols}x${rows}) box=${targetW}x${targetH} raw=${gdt}x${gdu}")
-                        }
-                    } else if (folderGridLogged.incrementAndGet() <= 16) {
-                        XposedBridge.log("$TAG Folder q7.gda state=$morphState 4x2=$want4x2 (${cols}x${rows}) box=${targetW}x${targetH} innerIcon=${gdt}x${gdu}")
-                    }
-                    inst
+                    if (gdt < 48 || gdu < 48) orig else inst
                 }.getOrNull() ?: return orig
 
                 scaledFolderParamsCache[cacheKey] = rebuilt
