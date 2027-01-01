@@ -47,7 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.33 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.34 into ${lpparam.packageName}")
 
         val morphIconClass = XposedHelpers.findClassIfExists(
             "com.bbk.launcher2.exploredesktop.ui.icon.MorphItemIcon", cl
@@ -469,6 +469,15 @@ class MorphIconHook : IXposedHookLoadPackage {
                                     runCatching { XposedHelpers.setIntField(span, "gdb", curY) }
                                 }
                             }
+                            val p4Sx = runCatching { XposedHelpers.getIntField(span, "gdc") }.getOrDefault(1)
+                            val p4Sy = runCatching { XposedHelpers.getIntField(span, "gdd") }.getOrDefault(1)
+                            if (p4Sx <= 1 && p4Sy <= 1) {
+                                presenterTargetSpan.remove(self)
+                            } else {
+                                val p4Cx = runCatching { XposedHelpers.getIntField(span, "gda") }.getOrDefault(0)
+                                val p4Cy = runCatching { XposedHelpers.getIntField(span, "gdb") }.getOrDefault(0)
+                                presenterTargetSpan[self] = intArrayOf(p4Cx, p4Cy, p4Sx, p4Sy)
+                            }
                         }
                         if (p4Logged.incrementAndGet() <= 12) {
                             XposedBridge.log("$TAG r7.gdk.P4() targetSpan=$span")
@@ -784,62 +793,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        // v8.33: Clear right-edge clipping on multi-cell MorphItemIcon and sync parent bounds
-        if (morphIconClass != null) {
-            runCatching {
-                XposedBridge.hookAllMethods(morphIconClass, "onLayout", object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val iconView = param.thisObject as? View ?: return
-                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
-                        val snap = presenterTargetSpan[presenter] ?: return
-                        val (_, _, sx, sy) = snap
-                        if (sx <= 1 && sy <= 1) return
-                        runCatching {
-                            iconView.clipToOutline = false
-                            XposedHelpers.callMethod(iconView, "setClipBounds", null as android.graphics.Rect?)
-                        }
-                        val parent = iconView.parent as? ViewGroup ?: return
-                        runCatching {
-                            parent.clipChildren = false
-                            parent.clipToPadding = false
-                        }
-                    }
-                })
-            }
-        }
-
-        // v8.32: Scale MorphItemIcon drawable to match committed multi-cell span (2x1, 1x2, 2x2)
-        if (morphIconClass != null) {
-            runCatching {
-                XposedBridge.hookAllMethods(morphIconClass, "Y8", object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val iconView = param.thisObject as? View ?: return
-                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
-                        val snap = presenterTargetSpan[presenter] ?: return
-                        val (_, _, sx, sy) = snap
-                        if (sx <= 1 && sy <= 1) return
-                        val d = param.args.getOrNull(0) as? BitmapDrawable ?: return
-                        val bmp = d.bitmap ?: return
-                        val cellLayout = runCatching { XposedHelpers.callMethod(presenter, "k5") }.getOrNull()
-                        val cellW = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellWidth") as? Int }.getOrNull() } ?: 180)
-                        val cellH = (cellLayout?.let { runCatching { XposedHelpers.callMethod(it, "getCellHeight") as? Int }.getOrNull() } ?: 210)
-                        val targetSide = (minOf(cellW * sx, cellH * sy) * 0.62f).toInt().coerceIn(bmp.width, 512)
-                        if (targetSide > bmp.width + 16) {
-                            val scaled = runCatching { Bitmap.createScaledBitmap(bmp, targetSide, targetSide, true) }.getOrNull()
-                            if (scaled != null) {
-                                val res = iconView.resources
-                                val newDrawable = BitmapDrawable(res, scaled)
-                                runCatching { XposedHelpers.callMethod(iconView, "setCompoundDrawablesFromCache", newDrawable) }
-                                runCatching { XposedHelpers.setObjectField(iconView, "gde", newDrawable) }
-                                iconView.invalidate()
-                            }
-                        }
-                    }
-                })
-            }
-        }
-
-        // v8.31: Restore MorphItemIcon clickability when stuck in morph/resize state & expand multi-cell draw bounds
+        // v8.34: Keep touch routing intact & bypass ItemIcon.o3 1x1 clamp cleanly with (0,0,w,h) bounds
         if (morphIconClass != null) {
             runCatching {
                 XposedBridge.hookAllMethods(morphIconClass, "onTouchEvent", object : XC_MethodHook() {
@@ -858,32 +812,67 @@ class MorphIconHook : IXposedHookLoadPackage {
                     }
                 })
             }
+        }
+
+        val itemIconClass = XposedHelpers.findClassIfExists(
+            "com.bbk.launcher2.launcherIcon.ui.icon.ItemIcon", cl
+        )
+        if (itemIconClass != null && morphIconClass != null) {
+            val o3Logged = AtomicInteger(0)
             runCatching {
-                XposedBridge.hookAllMethods(morphIconClass, "onDraw", object : XC_MethodHook() {
+                XposedBridge.hookAllMethods(itemIconClass, "o3", object : XC_MethodHook() {
+                    private fun resolveSpan(iconView: View): Pair<Int, Int> {
+                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull()
+                        val snap = presenter?.let { presenterTargetSpan[it] }
+                        if (snap != null && (snap[2] > 1 || snap[3] > 1)) {
+                            return snap[2] to snap[3]
+                        }
+                        val lp = iconView.layoutParams
+                        if (lp != null) {
+                            val lx = runCatching { XposedHelpers.getIntField(lp, "gdc") }.getOrNull()
+                                ?: runCatching { XposedHelpers.getIntField(lp, "cellHSpan") }.getOrNull()
+                            val ly = runCatching { XposedHelpers.getIntField(lp, "gdd") }.getOrNull()
+                                ?: runCatching { XposedHelpers.getIntField(lp, "cellVSpan") }.getOrNull()
+                            if (lx != null && ly != null && (lx > 1 || ly > 1)) {
+                                return lx to ly
+                            }
+                        }
+                        val cs = runCatching { XposedHelpers.callMethod(iconView, "getCellAndSpan") }.getOrNull()
+                        if (cs != null) {
+                            val sx = runCatching { XposedHelpers.getIntField(cs, "gdc") }.getOrDefault(1)
+                            val sy = runCatching { XposedHelpers.getIntField(cs, "gdd") }.getOrDefault(1)
+                            if (sx > 1 || sy > 1) return sx to sy
+                        }
+                        return 1 to 1
+                    }
+
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val iconView = param.thisObject as? android.view.View ?: return
-                        val presenter = runCatching { XposedHelpers.callMethod(iconView, "getPresenter") }.getOrNull() ?: return
-                        val snap = presenterTargetSpan[presenter] ?: return
-                        val (_, _, sx, sy) = snap
+                        val iconView = param.thisObject as? View ?: return
+                        if (!morphIconClass.isInstance(iconView)) return
+                        val (sx, sy) = resolveSpan(iconView)
                         if (sx <= 1 && sy <= 1) return
-                        val lp = iconView.layoutParams ?: return
-                        val curGdl = runCatching { XposedHelpers.callMethod(lp, "gdl", sx) }.isSuccess
-                        val curGdm = runCatching { XposedHelpers.callMethod(lp, "gdm", sy) }.isSuccess
-                        if (curGdl && curGdm && iconView.width > 0 && iconView.height > 0) {
-                            val drawables = runCatching {
-                                @Suppress("UNCHECKED_CAST")
-                                XposedHelpers.callMethod(iconView, "getCompoundDrawables") as? Array<Drawable?>
-                            }.getOrNull()
-                            val d = drawables?.firstOrNull { it != null } ?: drawables?.getOrNull(1)
-                            if (d != null && d !is android.graphics.drawable.ColorDrawable) {
-                                val targetW = iconView.width
-                                val targetH = (iconView.height * 0.72f).toInt().coerceAtLeast(d.bounds.height())
-                                if (d.bounds.width() < targetW * 0.6f || d.bounds.height() < targetH * 0.6f) {
-                                    val side = minOf(targetW, targetH)
-                                    val left = (targetW - side) / 2
-                                    val top = ((iconView.height - side) / 2).coerceAtLeast(0)
-                                    d.setBounds(left, top, left + side, top + side)
-                                }
+                        val oldI1 = runCatching { XposedHelpers.getBooleanField(iconView, "I1") }.getOrDefault(false)
+                        param.setObjectExtra("rin_o3_old_i1", oldI1)
+                        param.setObjectExtra("rin_o3_span", intArrayOf(sx, sy))
+                        runCatching { XposedHelpers.setBooleanField(iconView, "I1", true) }
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val oldI1 = param.getObjectExtra("rin_o3_old_i1") as? Boolean ?: return
+                        val iconView = param.thisObject as? View ?: return
+                        runCatching { XposedHelpers.setBooleanField(iconView, "I1", oldI1) }
+                        val span = param.getObjectExtra("rin_o3_span") as? IntArray ?: return
+                        val res = param.result as? Drawable ?: return
+                        val iw = res.intrinsicWidth
+                        val ih = res.intrinsicHeight
+                        if (iw > 0 && ih > 0) {
+                            // Never use non-zero left/top; TextView centers top compoundDrawables itself.
+                            res.setBounds(0, 0, iw, ih)
+                            if (res.javaClass.name == "u7.gds" && (iw > 180 || ih > 180)) {
+                                runCatching { XposedHelpers.setFloatField(res, "gdb", 1.0f) }
+                            }
+                            if (o3Logged.incrementAndGet() <= 20) {
+                                XposedBridge.log("$TAG o3 preserved ${iw}x${ih} bounds=${res.bounds} span=${span[0]}x${span[1]} cls=${res.javaClass.simpleName}")
                             }
                         }
                     }
