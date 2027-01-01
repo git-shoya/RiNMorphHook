@@ -47,6 +47,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         @Volatile
         private var lastScaledIconPx: Int = 0
         private val inLayoutSizeHook = ThreadLocal<Int>()
+        private val inAllAppsDepth = ThreadLocal<Int>()
 
         private fun getIconScale(): Float {
             val cur = cachedIconScale
@@ -130,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.39 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.40 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -146,6 +147,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val orig = param.result as? Int ?: return
                         if (orig <= 0) return
+                        if ((inAllAppsDepth.get() ?: 0) > 0) return
                         val scale = getIconScale()
                         if (Math.abs(scale - 1.0f) < 0.005f) {
                             lastScaledIconPx = orig
@@ -173,7 +175,27 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        if (a3GdhCls != null) {
+        // v8.40: Keep App Drawer icons at stock size (avoid overlapping labels)
+        val allAppsScopeHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                inAllAppsDepth.set((inAllAppsDepth.get() ?: 0) + 1)
+            }
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val d = ((inAllAppsDepth.get() ?: 1) - 1).coerceAtLeast(0)
+                inAllAppsDepth.set(d)
+            }
+        }
+        for (clsName in listOf(
+            "com.bbk.launcher2.ui.allapps.AllAppsGridAdapter",
+            "com.bbk.launcher2.ui.icon.AllAppIcon"
+        )) {
+            val c = XposedHelpers.findClassIfExists(clsName, cl) ?: continue
+            for (mName in listOf("onBindViewHolder", "onCreateViewHolder", "o3", "A6", "onMeasure")) {
+                runCatching { XposedBridge.hookAllMethods(c, mName, allAppsScopeHook) }
+            }
+        }
+
+                if (a3GdhCls != null) {
             val layoutScaleHook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     inLayoutSizeHook.set((inLayoutSizeHook.get() ?: 0) + 1)
@@ -269,14 +291,20 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val delta = (targetPx - baseOrigIconPx).coerceAtLeast(0)
                         if (delta <= 2) return
 
-                        val newPadX = (oldPadX - delta / 2).coerceAtLeast(8)
-                        val oldTotalV = (oldPadT + oldPadB).coerceAtLeast(1)
-                        val newTotalV = (oldTotalV - delta).coerceAtLeast(16)
-                        val newPadT = Math.round(oldPadT * (newTotalV.toFloat() / oldTotalV.toFloat())).coerceAtLeast(6)
-                        val newPadB = (newTotalV - newPadT).coerceAtLeast(6)
-
+                        val newPadX = (oldPadX - delta / 2).coerceAtLeast(10)
                         val newW = (totalW - 2 * newPadX).coerceAtLeast(targetPx)
-                        val newH = (totalH - newPadT - newPadB).coerceAtLeast(targetPx)
+
+                        val oldTotalV = (oldPadT + oldPadB).coerceAtLeast(1)
+                        val rawNewTotalV = (oldTotalV - delta).coerceAtLeast(16)
+                        var newH = (totalH - rawNewTotalV).coerceAtLeast(targetPx)
+                        // Keep 2x2 folders balanced (match 2x2 morphed icon aspect, not overly tall)
+                        if (sx == sy && sx >= 2) {
+                            val maxSquareH = (newW * 1.05f).toInt()
+                            if (newH > maxSquareH) newH = maxSquareH
+                        }
+                        val finalTotalV = (totalH - newH).coerceAtLeast(12)
+                        val newPadT = Math.round(oldPadT * (finalTotalV.toFloat() / oldTotalV.toFloat())).coerceAtLeast(6)
+                        val newPadB = (finalTotalV - newPadT).coerceAtLeast(6)
 
                         XposedHelpers.setIntField(obj, "gdj", newPadX)
                         XposedHelpers.setIntField(obj, "gdk", newPadT)
@@ -356,10 +384,12 @@ class MorphIconHook : IXposedHookLoadPackage {
                 }
                 val newE = if (isLarge) maxOf(oldE, 0.96f).coerceAtMost(0.98f) else maxOf(oldE, 0.92f).coerceAtMost(0.96f)
 
+                val ctorW = if (rotMode == 0) newW else newH
+                val ctorH = if (rotMode == 0) newH else newW
                 val rebuilt = runCatching {
                     val inst = XposedHelpers.newInstance(
                         q7GdaCls,
-                        newW, newH, cols, rows,
+                        ctorW, ctorH, cols, rows,
                         newPadX, newPadY, smallPadX, smallPadY,
                         dFlag, newE, newGapX
                     )
@@ -1427,7 +1457,7 @@ class MorphIconHook : IXposedHookLoadPackage {
                         val oldI1 = param.getObjectExtra("rin_o3_old_i1") as? Boolean
                         if (oldI1 == null) {
                             // Expand cached 1x1 square drawables to scaled targetPx (skip tiny thumbnails inside OriginFolder)
-                            if (!iconView.javaClass.name.contains("OriginFolderClickIcon")) {
+                            if (!iconView.javaClass.name.contains("OriginFolderClickIcon") && !iconView.javaClass.name.contains("AllAppIcon")) {
                                 val targetPx = currentTargetIconPx(baseOrigIconPx)
                                 val container = runCatching { XposedHelpers.callMethod(iconView, "getItemContainer") as? Long }.getOrNull() ?: -100L
                                 if (container == -101L && res is android.graphics.drawable.BitmapDrawable) {
