@@ -81,17 +81,20 @@ class MorphIconHook : IXposedHookLoadPackage {
             val w = bmp.width
             val h = bmp.height
             if (w < 16 || h < 16 || bmp.isRecycled) return false
-            val pts = arrayOf(
-                intArrayOf(1, 1),
-                intArrayOf(w - 2, 1),
-                intArrayOf(1, h - 2),
-                intArrayOf(w - 2, h - 2)
-            )
-            var opaque = 0
-            for (pt in pts) {
-                if (android.graphics.Color.alpha(bmp.getPixel(pt[0], pt[1])) > 180) opaque++
-            }
-            return opaque >= 3
+            if (android.os.Build.VERSION.SDK_INT >= 26 && bmp.config == Bitmap.Config.HARDWARE) return false
+            return runCatching {
+                val pts = arrayOf(
+                    intArrayOf(1, 1),
+                    intArrayOf(w - 2, 1),
+                    intArrayOf(1, h - 2),
+                    intArrayOf(w - 2, h - 2)
+                )
+                var opaque = 0
+                for (pt in pts) {
+                    if (android.graphics.Color.alpha(bmp.getPixel(pt[0], pt[1])) > 180) opaque++
+                }
+                opaque >= 3
+            }.getOrDefault(false)
         }
 
         private fun applySquircleMask(src: Bitmap, outSize: Int): Bitmap {
@@ -107,8 +110,8 @@ class MorphIconHook : IXposedHookLoadPackage {
                 val t = (2.0 * Math.PI * i) / steps
                 val ct = Math.cos(t)
                 val st = Math.sin(t)
-                val x = half + r * Math.signum(ct) * Math.pow(Math.abs(ct), exp).toFloat()
-                val y = half + r * Math.signum(st) * Math.pow(Math.abs(st), exp).toFloat()
+                val x = (half + r * Math.signum(ct) * Math.pow(Math.abs(ct), exp)).toFloat()
+                val y = (half + r * Math.signum(st) * Math.pow(Math.abs(st), exp)).toFloat()
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             path.close()
