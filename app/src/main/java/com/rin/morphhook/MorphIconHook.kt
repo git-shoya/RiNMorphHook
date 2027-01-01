@@ -131,7 +131,7 @@ class MorphIconHook : IXposedHookLoadPackage {
         ) return
 
         val cl = lpparam.classLoader
-        XposedBridge.log("$TAG Loaded v8.49 into ${lpparam.packageName}")
+        XposedBridge.log("$TAG Loaded v8.50 into ${lpparam.packageName}")
 
         // v8.38: Global grid icon sizing (default 1.16x; override via: settings put global rin_icon_scale 1.22)
         val envMainCls = XposedHelpers.findClassIfExists(
@@ -555,13 +555,40 @@ class MorphIconHook : IXposedHookLoadPackage {
             })
         }
 
-        // 3. Scope helpers
+        // 3. Scope helpers (v8.50: skip OriginFolderIcon / pb.c0 so folders keep native Global drag animations)
+        val scopeStack = ThreadLocal<java.util.ArrayDeque<Boolean>>()
+        fun isFolderMorphCall(param: XC_MethodHook.MethodHookParam): Boolean {
+            val self = param.thisObject ?: return false
+            val clsName = self.javaClass.name
+            if (clsName == "pb.c0") return true
+            if (clsName.endsWith("MorphResizeView")) {
+                val folderIcon = runCatching { XposedHelpers.getObjectField(self, "gdn") }.getOrNull()
+                if (folderIcon != null) return true
+            }
+            val args = param.args
+            if (args != null) {
+                for (a in args) {
+                    if (a != null && a.javaClass.name.contains("OriginFolderIcon")) return true
+                }
+            }
+            return false
+        }
+
         val scopeHook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
+                val stack = scopeStack.get() ?: java.util.ArrayDeque<Boolean>().also { scopeStack.set(it) }
+                if (isFolderMorphCall(param)) {
+                    stack.push(false)
+                    return
+                }
+                stack.push(true)
                 morphScopeDepth.set((morphScopeDepth.get() ?: 0) + 1)
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
+                val stack = scopeStack.get()
+                val didInc = if (stack != null && !stack.isEmpty()) stack.pop() else true
+                if (!didInc) return
                 val next = (morphScopeDepth.get() ?: 0) - 1
                 morphScopeDepth.set(if (next > 0) next else 0)
             }
@@ -583,6 +610,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(presenterClass, "K5", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val self = param.thisObject ?: return
+                    if (folderPresenterClass != null && folderPresenterClass.isInstance(self)) return
                     val info = runCatching { XposedHelpers.callMethod(self, "D5") }.getOrNull() ?: return
                     val safeMode = runCatching {
                         XposedHelpers.callMethod(info, "isDisabledBySafeMode") as? Boolean
@@ -920,11 +948,7 @@ class MorphIconHook : IXposedHookLoadPackage {
             }
         }
 
-        if (folderPresenterClass != null) {
-            for (mName in listOf("M5", "Z4", "S4", "P4", "i")) {
-                runCatching { XposedBridge.hookAllMethods(folderPresenterClass, mName, scopeHook) }
-            }
-        }
+        // v8.50: Do not wrap pb.c0 in scopeHook; stock Global already supports folder morphing
 
         // 4b. Implement r1.gda.B2 logic on BaseCellLayout.a() so Global CellLayout validates morph spans
         val baseCellLayoutClass = XposedHelpers.findClassIfExists(
@@ -939,6 +963,10 @@ class MorphIconHook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val cellLayout = param.thisObject ?: return
                     if (exploreCellLayoutClass != null && exploreCellLayoutClass.isInstance(cellLayout)) {
+                        return
+                    }
+                    val targetView = param.args.getOrNull(0)
+                    if (targetView != null && targetView.javaClass.name.contains("OriginFolderIcon")) {
                         return
                     }
                     val itemView = param.args.getOrNull(0) ?: return
@@ -1573,6 +1601,31 @@ class MorphIconHook : IXposedHookLoadPackage {
                         }
                         if (gdhLogged.incrementAndGet() <= 12) {
                             XposedBridge.log("$TAG nb.gdk.gdh($arg0,$arg1) gdk=${gdkObj != null} gdl=${gdlObj != null}")
+                        }
+                    }
+                })
+            }
+            // v8.50: Log nb.gdk.gdd start/end rects & gdc update fractions
+            val animDiagCount = AtomicInteger(0)
+            runCatching {
+                XposedBridge.hookAllMethods(folderMorphAnimClass, "gdd", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val self = param.thisObject ?: return
+                        if (animDiagCount.incrementAndGet() <= 8) {
+                            val r0 = runCatching { XposedHelpers.callMethod(self, "gdg") }.getOrNull()
+                            val r1 = runCatching { XposedHelpers.callMethod(self, "gde") }.getOrNull()
+                            val va = runCatching { XposedHelpers.getObjectField(self, "gdo") as? android.animation.ValueAnimator }.getOrNull()
+                            XposedBridge.log("$TAG nb.gdk.gdd() start=$r0 end=$r1 dur=${va?.duration} running=${va?.isRunning} scope=${morphScopeDepth.get() ?: 0}")
+                        }
+                    }
+                })
+                val gdcMidLogged = AtomicInteger(0)
+                XposedBridge.hookAllMethods(folderMorphAnimClass, "gdc", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val f = param.args.getOrNull(0) as? Float ?: return
+                        if (f > 0.25f && f < 0.75f && gdcMidLogged.incrementAndGet() <= 8) {
+                            val rectF = runCatching { XposedHelpers.getObjectField(param.thisObject, "gdn") }.getOrNull()
+                            XposedBridge.log("$TAG nb.gdk.gdc(f=${"%.2f".format(f)}) rectF=$rectF")
                         }
                     }
                 })
